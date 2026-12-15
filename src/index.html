@@ -12,10 +12,24 @@
     <link rel="apple-touch-icon" href="/apple-touch-icon.png" />
     <link rel="preload" href="/assets/app.css" as="style" />
     <link rel="modulepreload" href="/assets/app.js" />
-    <!-- the data, requested alongside the script rather than after it runs -->
-    <link rel="preload" href="/api/me" as="fetch" crossorigin />
-    <link rel="preload" href="/api/themes/__SHORT__/config" as="fetch" crossorigin />
-    <link rel="preload" href="/api/nodes" as="fetch" crossorigin fetchpriority="low" />
+    <script>
+      // WebKit may download fetch preloads twice. Hand each request directly
+      // to the module instead. Only this document holds these three promises.
+      if (!document.hidden && window.fetch && window.AbortController) {
+        const reads = window.__kerfReads = new Map()
+        for (const path of ["/me", "/themes/__SHORT__/config", "/nodes"]) {
+          const controller = new AbortController()
+          const response = fetch("/api" + path, { signal: controller.signal, cache: "no-store" }).catch(() => null)
+          reads.set(path, { controller, response })
+        }
+        const discard = () => {
+          for (const read of reads.values()) read.controller.abort()
+          reads.clear()
+        }
+        document.addEventListener("visibilitychange", discard, { once: true })
+        window.addEventListener("pagehide", discard, { once: true })
+      }
+    </script>
     <link rel="preload" href="/fonts/kerf.woff2" as="font" type="font/woff2" crossorigin />
     <link rel="preload" href="/fonts/space-grotesk.woff2" as="font" type="font/woff2" crossorigin />
     <title>Monitor</title>

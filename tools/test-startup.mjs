@@ -25,7 +25,7 @@ function gate() {
   return { wait: promise, release: resolve }
 }
 
-async function open(t, { held = [], isPublic = true, offline = false, authed = false, path: start = '/', layout, config = {}, node = {}, historyData } = {}) {
+async function open(t, { held = [], isPublic = true, offline = false, authed = false, path: start = '/', layout, config = {}, node = {}, historyData, failOnce } = {}) {
   const page = await browser.newPage({
     viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true,
     locale: 'zh-CN', timezoneId: 'Asia/Shanghai', serviceWorkers: 'block'
@@ -33,7 +33,7 @@ async function open(t, { held = [], isPublic = true, offline = false, authed = f
   page.setDefaultTimeout(4000)
   const gates = new Map(held.map(p => [p, gate()]))
   const f = {
-    page, offline, name, sockets: 0, requests: [], errors: [],
+    page, offline, name, sockets: 0, requests: [], errors: [], failOnce,
     hold(path) { gates.set(path, gate()) },
     release(path) { gates.get(path)?.release(); gates.delete(path) },
     count(path) { return f.requests.filter(p => p === path).length }
@@ -59,6 +59,11 @@ async function open(t, { held = [], isPublic = true, offline = false, authed = f
     if (path.startsWith('/api/')) {
       await gates.get(path)?.wait
       if (f.offline) return route.abort('internetdisconnected')
+      if (f.failOnce === path) {
+        f.failOnce = null
+        return route.fulfill({ status: 503, body: 'Unavailable' })
+      }
+      if (path === nodes && f.expired) return route.fulfill({ status: 401, body: 'Sign in' })
       if (path === me) return route.fulfill({ json: { site_name: 'Fixture site', public_page: isPublic, authed, history_days: 30 } })
       if (path === theme) return route.fulfill({ json: { ...settings, ...(layout && { layout, show_latency: true }), ...config } })
       if (path === nodes) return route.fulfill({ json: { nodes: [{ id: 'delta', name: f.name, online: !!layout, ...node }] } })
@@ -94,6 +99,19 @@ async function open(t, { held = [], isPublic = true, offline = false, authed = f
 
 const row = (page, label = name) => page.locator('#nodes .rows .row').filter({ hasText: label })
 const wasRendered = page => page.evaluate(() => sessionStorage.getItem('fixture-node-rendered') === 'yes')
+const visible = (page, shown) => page.evaluate(show => {
+  Object.defineProperty(document, 'hidden', { configurable: true, value: !show })
+  Object.defineProperty(document, 'visibilityState', { configurable: true, value: show ? 'visible' : 'hidden' })
+  document.dispatchEvent(new Event('visibilitychange'))
+}, shown)
+const lifecycle = (page, type) => page.evaluate(event => window.dispatchEvent(
+  event.startsWith('page') ? new PageTransitionEvent(event, { persisted: true }) : new Event(event)
+), type)
+async function live(f, label) {
+  f.socket.send(JSON.stringify({ nodes: [{ id: 'delta', name: label, online: false }] }))
+  await row(f.page, label).waitFor()
+  await f.page.locator('.kerf-sync[data-mode="live"]').waitFor()
+}
 
 test('cold launch can paint while the stylesheet is still downloading', async t => {
   const f = await open(t, { held: ['stylesheet'] })
@@ -104,6 +122,7 @@ test('cold launch can paint while the stylesheet is still downloading', async t 
   for (const type of ['.js', '.css']) {
     assert.equal(f.requests.filter(path => path.endsWith(type)).length, 1)
   }
+  for (const api of [me, theme, nodes]) assert.equal(f.count(api), 1, api)
 })
 
 test('slow identity and theme: main contains a visible loading state', async t => {
@@ -164,28 +183,143 @@ test('offline launch offers a retry that recovers when the network returns', asy
   await row(page).waitFor()
 })
 
-test('return from background keeps existing data, refreshes HTTP and reconnects the live stream', async t => {
+for (const api of [me, theme, nodes]) {
+  test(`a transient failure of ${api} recovers automatically without reloading`, async t => {
+    const f = await open(t, { failOnce: api })
+    await row(f.page).waitFor({ timeout: 3000 })
+    await f.page.locator('#overview h1').filter({ hasText: settings.hero_title }).waitFor()
+    assert.equal(f.count(api), 2)
+    assert.equal(f.count('/'), 1)
+  })
+}
+
+test('a suspended private launch drops its early snapshot and checks permission again', async t => {
+  const f = await open(t, { held: [me], isPublic: false, authed: true })
+  const { page } = f
+  await page.locator('#main .loading').waitFor()
+  await visible(page, false)
+  f.release(me)
+  f.name = 'After interruption'
+  await visible(page, true)
+  await row(page, f.name).waitFor()
+  assert.equal(f.count(me), 2)
+  assert.equal(await wasRendered(page), false)
+})
+
+test('visibility, network and page restoration together trigger one refresh and reconnect', async t => {
   const f = await open(t)
   const { page } = f
-  const visible = shown => page.evaluate(show => {
-    Object.defineProperty(document, 'hidden', { configurable: true, value: !show })
-    Object.defineProperty(document, 'visibilityState', { configurable: true, value: show ? 'visible' : 'hidden' })
-    document.dispatchEvent(new Event('visibilitychange'))
-  }, shown)
   await row(page).waitFor()
   await row(page).scrollIntoViewIfNeeded()
   const reads = f.count(nodes)
   const sockets = f.sockets
-  await visible(false)
+  await visible(page, false)
   f.name = 'Fixture-Echo'
   f.hold(nodes)
-  await visible(true)
+  await visible(page, true)
+  await lifecycle(page, 'online')
+  await lifecycle(page, 'pageshow')
   await page.waitForTimeout(250)
   assert.ok(await row(page).isVisible(), 'the old list disappeared before the new response')
   f.release(nodes)
   await row(page, f.name).waitFor()
-  assert.ok(f.count(nodes) > reads)
-  assert.ok(f.sockets > sockets, 'expected a fresh socket')
+  assert.equal(f.count(nodes), reads + 1)
+  assert.equal(f.sockets, sockets + 1)
+})
+
+test('brief switch keeps a healthy stream and ignores frames until the new snapshot', async t => {
+  const f = await open(t, { isPublic: false, authed: true })
+  const { page } = f
+  await row(page).waitFor()
+  await live(f, 'Before switch')
+  const socket = f.socket
+  const reads = f.count(nodes)
+  await visible(page, false)
+  f.hold(nodes)
+  f.name = 'Current'
+  await visible(page, true)
+  await lifecycle(page, 'online')
+  socket.send(JSON.stringify({ nodes: [{ id: 'delta', name: 'Stale', online: false }] }))
+  await page.waitForTimeout(150)
+  assert.ok(await row(page, 'Before switch').isVisible())
+  f.release(nodes)
+  await row(page, f.name).waitFor()
+  assert.equal(f.socket, socket)
+  assert.equal(f.count(nodes), reads + 1)
+  await live(f, 'New live')
+})
+
+test('network coming online after a failed foreground refresh wakes the page immediately', async t => {
+  const f = await open(t)
+  await row(f.page).waitFor()
+  await visible(f.page, false)
+  f.failOnce = nodes
+  f.name = 'Reconnected'
+  await visible(f.page, true)
+  await f.page.locator('.kerf-sync[data-mode="retry"]').waitFor()
+  await lifecycle(f.page, 'online')
+  await row(f.page, f.name).waitFor()
+  assert.equal(f.sockets, 3)
+  assert.equal(f.count(nodes), 3)
+})
+
+test('pagehide and persisted pageshow recover even without a visibility event', async t => {
+  const f = await open(t)
+  await row(f.page).waitFor()
+  await live(f, 'Live before freeze')
+  const sockets = f.sockets
+  await lifecycle(f.page, 'pagehide')
+  f.name = 'Restored'
+  await lifecycle(f.page, 'pageshow')
+  await row(f.page, f.name).waitFor()
+  assert.equal(f.sockets, sockets + 1)
+})
+
+test('a slow resume snapshot has its full timeout before replacing a retained stream', async t => {
+  const f = await open(t)
+  await row(f.page).waitFor()
+  await live(f, 'Before slow network')
+  await visible(f.page, false)
+  f.hold(nodes)
+  f.name = 'Slow response'
+  await visible(f.page, true)
+  await f.page.waitForTimeout(3700)
+  f.release(nodes)
+  await row(f.page, f.name).waitFor()
+  assert.equal(f.count(nodes), 2)
+  assert.equal(f.sockets, 1)
+  await live(f, 'Live again')
+})
+
+test('a long suspension replaces an apparently open connection when timers were frozen', async t => {
+  const f = await open(t)
+  await row(f.page).waitFor()
+  await live(f, 'Live before long switch')
+  await visible(f.page, false)
+  await f.page.evaluate(() => {
+    const now = Date.now
+    Date.now = () => now() + 120_000
+  })
+  f.name = 'Refreshed'
+  await visible(f.page, true)
+  await row(f.page, f.name).waitFor()
+  assert.equal(f.sockets, 2)
+})
+
+test('session expiry during a brief app switch removes private data and stops refresh', async t => {
+  const f = await open(t, { isPublic: false, authed: true })
+  await row(f.page).waitFor()
+  await live(f, 'Private')
+  await visible(f.page, false)
+  f.expired = true
+  await visible(f.page, true)
+  await f.page.locator('#main .closing').waitFor()
+  const reads = f.count(nodes)
+  await lifecycle(f.page, 'online')
+  await lifecycle(f.page, 'pageshow')
+  assert.equal(await row(f.page, 'Private').count(), 0)
+  assert.equal(f.count(nodes), reads)
+  assert.equal(f.sockets, 1)
 })
 
 test('manual refresh keeps the previous snapshot visible and finishes on a fresh push', async t => {

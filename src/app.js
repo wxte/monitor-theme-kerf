@@ -60,24 +60,26 @@ function setNum(el, text) {
   el.__target = text
   const a = NUM.exec(prev), b = NUM.exec(text)
   cancelAnimationFrame(el.__raf)
+  clearTimeout(el.__bumpTimer)
+  const restarting = el.classList.contains("bump")
+  if (restarting) el.classList.remove("bump")
   if (!a || !b || a[1] !== b[1] || a[3] !== b[3] || a[2] === b[2] || calm.matches || document.hidden) {
-    el.textContent = text
+    setText(el, text)
     el.__shown = text
     return
   }
   const from = parseFloat(a[2]), to = parseFloat(b[2])
   const digits = (b[2].split(".")[1] || "").length
   const t0 = performance.now(), dur = 900
-  el.classList.remove("bump")
-  void el.offsetWidth
+  if (restarting) void el.offsetWidth
   el.classList.add("bump")
-  setTimeout(() => el.classList.remove("bump"), 1200)
+  el.__bumpTimer = setTimeout(() => el.classList.remove("bump"), 1200)
   const step = (now) => {
-    const t = Math.min(1, (now - t0) / dur)
+    const t = !el.isConnected || document.hidden ? 1 : Math.max(0, Math.min(1, (now - t0) / dur))
     let v = from + (to - from) * easeOutBack(t)
     if (from >= 0 && to >= 0) v = Math.max(0, v)
     el.__shown = t < 1 ? `${b[1]}${v.toFixed(digits)}${b[3]}` : text
-    el.textContent = el.__shown
+    setText(el, el.__shown)
     if (t < 1) el.__raf = requestAnimationFrame(step)
   }
   el.__raf = requestAnimationFrame(step)
@@ -86,8 +88,10 @@ function setNum(el, text) {
 /** Items float up one after another; restarted when the list they belong to changes. */
 function enter(el, i) {
   if (calm.matches) return
-  el.classList.remove("enter")
-  void el.offsetWidth
+  if (el.classList.contains("enter")) {
+    el.classList.remove("enter")
+    void el.offsetWidth
+  }
   el.style.animationDelay = `${Math.min(i, 12) * 45}ms`
   el.classList.add("enter")
   // once played, the class goes: a node the browser re-attaches would replay it
@@ -279,6 +283,7 @@ function countryList(codes) {
 class ApiError extends Error {
   constructor(status, message) { super(message); this.status = status }
 }
+const temporaryFailure = e => e instanceof ApiError && (e.status === 0 || e.status >= 500)
 
 async function failure(res) {
   // the hub's own errors are one line of plain text meant for the reader;
@@ -289,16 +294,26 @@ async function failure(res) {
     (res.status >= 500 ? `服务暂时无法访问（HTTP ${res.status}），稍后再试` : `请求被拦截（HTTP ${res.status}），稍后再试`))
 }
 
+const firstReads = window.__kerfReads ?? new Map()
+delete window.__kerfReads
+function discardFirstReads() {
+  for (const read of firstReads.values()) read.controller.abort()
+  firstReads.clear()
+}
+
 // Bound a request including the response body. Refreshing views already have
 // their own retry schedules. Never queue another six timeouts behind a slow GET.
 async function api(path, { signal, timeout = 15_000 } = {}) {
-  const controller = new AbortController()
+  const early = firstReads.get(path)
+  firstReads.delete(path)
+  const controller = early?.controller ?? new AbortController()
   const cancel = () => controller.abort()
   if (signal?.aborted) cancel()
   else signal?.addEventListener("abort", cancel, { once: true })
   const timer = setTimeout(cancel, timeout)
   try {
-    const res = await fetch(`/api${path}`, { signal: controller.signal })
+    const res = await (early ? early.response : fetch(`/api${path}`, { signal: controller.signal, cache: "no-store" }))
+    if (!res || controller.signal.aborted) throw new Error()
     if (!res.ok) throw await failure(res)
     if (res.status !== 204) return await res.json()
   } catch (e) {
@@ -324,8 +339,14 @@ function fits(field, value) {
     default: return typeof value === "string"
   }
 }
-async function loadConfig() {
-  let saved = await api(`/themes/${manifest.short}/config`, { timeout: 6_000 }).catch(() => null)
+async function loadConfig(signal) {
+  const read = () => api(`/themes/${manifest.short}/config`, { signal, timeout: 6_000 })
+  let saved = await read().catch(async e => {
+    if (signal.aborted || !temporaryFailure(e)) return null
+    await new Promise(resolve => setTimeout(resolve, 800))
+    if (signal.aborted || state.closed) return null
+    return read().catch(() => null)
+  })
   if (!saved || typeof saved !== "object") saved = {}
   return Object.fromEntries(FIELDS.map((f) => [f.key, fits(f, saved[f.key]) ? saved[f.key] : f.default]))
 }
@@ -374,7 +395,14 @@ function updateSync() {
 
 function startStream({ onNodes, onError, onClosed }) {
   let socket = null, poll = null, retry = null, silent = null
-  let pending = null
+  let pending = null, quickRetry = null, closeTimer = null
+  let active = false, generation = 0, keepUntil = 0, canRetry = true
+  const foreground = () => active && !document.hidden && !state.closed
+  const stopRetry = () => {
+    clearTimeout(quickRetry)
+    quickRetry = null
+    canRetry = false
+  }
 
   const receive = (list) => onNodes(safeNodes(list))
   const status = (mode = syncInfo.mode) => {
@@ -389,20 +417,32 @@ function startStream({ onNodes, onError, onClosed }) {
   }
 
   const fetchOnce = async () => {
-    if (pending || document.hidden) return
+    if (pending || !foreground()) return
     const request = pending = new AbortController()
     status()
     try {
       const data = await api("/nodes", { signal: request.signal, timeout: 5000 })
       if (request !== pending) return
       if (!Array.isArray(data?.nodes)) throw new ApiError(0, "节点数据暂时不可用")
+      stopRetry()
+      if (keepUntil) watch(true)
+      keepUntil = 0
       // An open socket alone does not mean that reports are arriving.
       if (syncInfo.mode !== "live") startPolling()
       receive(data.nodes)
     } catch (e) {
       if (request !== pending) return
       if (e.status === 401) { pause(); onClosed(); return }
-      if (syncInfo.mode !== "live") status("retry")
+      if (syncInfo.mode !== "live") {
+        startPolling()
+        status("retry")
+        // One fast recovery when waking with a temporarily unavailable network.
+        if (canRetry && temporaryFailure(e)) {
+          canRetry = false
+          quickRetry = setTimeout(fetchOnce, 800)
+          return
+        }
+      }
       onError(e.message)
     } finally {
       if (request === pending) { pending = null; status() }
@@ -414,24 +454,37 @@ function startStream({ onNodes, onError, onClosed }) {
   }
 
   const url = `${location.protocol === "https:" ? "wss" : "ws"}://${location.host}/api/ws${GZIP}`
+  const watch = (retained = false) => {
+    clearTimeout(silent)
+    silent = setTimeout(() => {
+      if (!foreground()) return
+      // A suspended socket can look open even though the server dropped it.
+      if (retained) { disconnect(); connect(); return }
+      if (syncInfo.mode === "live") onError("实时数据中断，正在重新连接")
+      restart()
+    }, retained ? 3_500 : 10_000)
+  }
   const connect = () => {
+    if (!foreground() || socket) return
     let opened
     try { opened = new WebSocket(url) } catch { startPolling(); return }
     socket = opened
-    const watch = () => {
-      if (silent) clearTimeout(silent)
-      silent = setTimeout(() => { onError("实时数据中断，正在重新连接"); resume() }, 10_000)
-    }
     watch()
     let decoded = Promise.resolve()
     opened.onmessage = (event) => {
+      // Ignore background frames. A retained connection waits for a fresh,
+      // authorized snapshot before it can update a resumed private page.
+      if (!foreground() || keepUntil) return
+      const epoch = generation
       decoded = decoded.then(async () => {
+        if (generation !== epoch || opened !== socket) return
         const text = await frameText(event.data)
-        if (opened !== socket || opened.readyState !== WebSocket.OPEN) return
+        if (!foreground() || generation !== epoch || opened !== socket || opened.readyState !== WebSocket.OPEN) return
         const nodes = JSON.parse(text).nodes
         if (!Array.isArray(nodes)) return
         // A delayed snapshot must not overwrite a newer live frame.
         cancelRead()
+        stopRetry()
         watch()
         if (poll) { clearInterval(poll); poll = null }
         status("live")
@@ -440,34 +493,68 @@ function startStream({ onNodes, onError, onClosed }) {
     }
     opened.onerror = () => opened.close()
     opened.onclose = () => {
+      if (opened !== socket) return
       socket = null
-      if (silent) clearTimeout(silent)
+      clearTimeout(silent)
+      keepUntil = 0
+      if (!foreground()) return
       // a full hub answers the handshake with 503: keep polling, retry later
       startPolling()
       retry = setTimeout(connect, 5000)
     }
   }
 
-  const pause = () => {
-    cancelRead()
+  const disconnect = () => {
+    keepUntil = 0
     if (socket) { socket.onclose = null; socket.onmessage = null; socket.close(); socket = null }
-    if (poll) clearInterval(poll)
-    if (retry) clearTimeout(retry)
-    if (silent) clearTimeout(silent)
+  }
+  const pause = (brief = false) => {
+    if (!active && brief) return
+    active = false
+    generation++
+    cancelRead()
+    stopRetry()
+    clearInterval(poll)
+    clearTimeout(retry)
+    clearTimeout(silent)
+    clearTimeout(closeTimer)
     poll = retry = silent = null
+    if (brief && syncInfo.mode === "live" && socket?.readyState === WebSocket.OPEN) {
+      // An app switch or Control Center often lasts just a few seconds.
+      keepUntil = Date.now() + 8_000
+      closeTimer = setTimeout(disconnect, 8_000)
+    } else disconnect()
     status(document.hidden ? "paused" : "connecting")
   }
   const resume = () => {
-    pause()
-    if (!document.hidden && !state.closed) { fetchOnce(); connect() }
+    if (active || document.hidden || state.closed) return
+    active = canRetry = true
+    clearTimeout(closeTimer)
+    status("connecting")
+    if (keepUntil > Date.now() && socket?.readyState === WebSocket.OPEN) {
+      // Allow a slow snapshot to finish before timing the next live frame.
+      watch()
+    } else {
+      disconnect()
+      connect()
+    }
+    fetchOnce()
   }
-  document.addEventListener("visibilitychange", () => (document.hidden ? pause() : resume()))
+  const restart = () => { pause(); resume() }
+  document.addEventListener("visibilitychange", () => (document.hidden ? pause(true) : resume()))
+  window.addEventListener("pagehide", () => pause())
+  window.addEventListener("pageshow", e => { if (e.persisted) resume() })
   window.addEventListener("offline", () => { pause(); status("offline"); onError("网络已断开，恢复后将自动重连") })
-  window.addEventListener("online", resume)
+  window.addEventListener("online", () => {
+    // Visibility may have returned *before* connectivity. Retry an already
+    // failed read, but let a pending one or a healthy stream finish normally.
+    if (!active) resume()
+    else if (foreground() && !pending && (quickRetry || syncInfo.mode === "retry" || (!socket && state.error))) restart()
+  })
   // Keep a healthy socket open. A newer push also completes a manual refresh.
-  syncInfo.refresh = () => socket || poll ? fetchOnce() : resume()
+  syncInfo.refresh = () => active ? fetchOnce() : resume()
   resume()
-  return resume
+  return restart
 }
 
 /* ════════════════════════ state & routing ════════════════════════ */
@@ -2891,21 +2978,53 @@ function applyConfig(config) {
   updateShell()
 }
 
-async function main() {
+function main() {
   buildShell()
-  shell.retry = () => location.reload()
-  const settings = loadConfig()
-  let me
-  try {
-    me = await api("/me", { timeout: 5000 })
-    if (typeof me?.public_page !== "boolean" && me?.authed !== true) throw new Error()
-  } catch {
-    shell.main.replaceChildren(h("section", { class: "closing wrap", role: "status" },
-      h("p", { text: "暂时无法连接监控服务" }),
-      h("button", { type: "button", class: "btn btn-primary", text: "重新连接", on: { click: shell.retry } })))
-    return
+  const loading = shell.main.firstChild
+  const startup = new AbortController()
+  const options = { signal: startup.signal }
+  let attempt = null, retryTimer = null
+  const suspend = () => {
+    clearTimeout(retryTimer)
+    attempt?.abort()
+    attempt = null
+    discardFirstReads()
   }
-  if (!me.public_page && !me.authed) { location.replace("/admin/"); return }
+  const begin = async (retry = true) => {
+    if (attempt || document.hidden || startup.signal.aborted) return
+    clearTimeout(retryTimer)
+    if (shell.main.firstChild !== loading) shell.main.replaceChildren(loading)
+    const request = attempt = new AbortController()
+    const settings = loadConfig(request.signal)
+    let me
+    try {
+      me = await api("/me", { signal: request.signal, timeout: 5000 })
+      if (typeof me?.public_page !== "boolean" && me?.authed !== true) throw new Error()
+    } catch (error) {
+      if (attempt !== request) return
+      suspend()
+      if (retry && navigator.onLine && temporaryFailure(error)) {
+        retryTimer = setTimeout(() => begin(false), 800)
+      }
+      shell.main.replaceChildren(h("section", { class: "closing wrap", role: "status" },
+        h("p", { text: "暂时无法连接监控服务" }),
+        h("button", { type: "button", class: "btn btn-primary", text: "重新连接", on: { click: () => begin() } })))
+      return
+    }
+    if (attempt !== request) return
+    startup.abort()
+    if (!me.public_page && !me.authed) { suspend(); location.replace("/admin/"); return }
+    await showDashboard(me, settings)
+  }
+  // The initial permission check itself may be interrupted by an app switch.
+  document.addEventListener("visibilitychange", () => document.hidden ? suspend() : begin(), options)
+  window.addEventListener("pagehide", suspend, options)
+  window.addEventListener("pageshow", e => { if (e.persisted) begin() }, options)
+  window.addEventListener("online", () => begin(), options)
+  begin()
+}
+
+async function showDashboard(me, settings) {
   state.me = me
   shell.retry = startStream({
     onNodes,
@@ -2921,7 +3040,7 @@ async function main() {
   })
   // Give a nearly ready theme a short head start. Otherwise show a
   // compact list without optional sections until the saved layout arrives.
-  const config = await Promise.race([settings, new Promise(resolve => setTimeout(resolve, 120))])
+  const config = await Promise.race([settings, new Promise(resolve => setTimeout(resolve, 60))])
   applyConfig(config ?? { ...state.config, layout: "list", show_terminal: false,
     show_map: false, show_price: false, show_latency: false, hero_subtitle: "" })
   route()

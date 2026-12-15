@@ -1,6 +1,6 @@
 # Kerf
 
-当前正式版为 **v1.0.2**。已安装旧编号 2.x 的站点若检查更新时未提示新版本，可在「主题」页上传本仓库正式版的 `theme.tar.gz`，沿用 `kerf` 主题标识和原设置。
+当前正式版为 **v1.0.3**。已安装旧编号 2.x 的站点若检查更新时未提示新版本，可在「主题」页上传本仓库正式版的 `theme.tar.gz`，沿用 `kerf` 主题标识和原设置。
 
 [monitor](https://github.com/monitor-probe/monitor) 的公开状态页主题。黑白极简，标题用一套自制的细线断笔字体：每个笔画在交接处断开一道细缝（kerf，锯缝），节点报告做成终端窗口，节点卡片做成价格卡的样子：价格、CPU / 内存 / 磁盘 / 流量进度条、各线路延迟与丢包。
 
@@ -112,7 +112,7 @@ MOCK_NODES=480 node tools/mock-hub.mjs  # 造 480 个节点，测长列表性能
 
 ## 启动和手机端测试
 
-用 Node.js 22 和本机 Chrome 运行。测试只用模拟数据，覆盖登录检查、慢请求、断网重试、切回前台和手机点按。
+用 Node.js 22 和本机 Chrome 运行。测试只用模拟数据，覆盖登录检查、慢请求、断网重试、前后台切换、页面恢复、登录过期和手机点按。
 
 ```sh
 npm install --no-save --no-package-lock esbuild@0.28.2 playwright-core
@@ -124,20 +124,22 @@ node --test tools/test-startup.mjs
 
 - 资源全部带指纹放在 `assets/`，走 hub 的一年缓存；再次打开只需重新确认 `index.html`
 - 字体 WOFF2 并预加载，回退字体按真实字宽校准，字体换入时版面不跳
-- 节点数据、站点信息和主题设置在页面开头就预取，和脚本下载并行
+- 页面在下载脚本时同时请求站点信息、主题设置和节点数据。脚本直接使用这三次请求的结果，避免 WebKit 重复下载。节点数据不写入本地存储
+- 首次请求遇到短暂的网络或服务故障时会快速重试一次。权限检查失败时不显示节点
 - 确认有权查看后，如果主题设置还没返回，先显示精简列表。配置加载完成后恢复所选布局
 - 收到实时数据后取消尚未完成的首次读取，避免列表倒退到旧状态
 - 屏幕外的行和卡片不排版、不绘制（`content-visibility`），也不做每 2 秒的更新，滚到时再补上最新数据
 - 只移动顺序变了的元素，推送不会让动画重播
+- 手机和主屏幕模式保留淡入与上浮效果，首帧即可阅读。延迟数字继续滚动，只在显示值变化时更新文字
 - 常驻动效（在线点、延迟光圈）只用 transform 和 opacity，由 GPU 合成；光圈只在新数据到来后播三次
 - 480 个节点、手机 4 倍降速下，每 2 秒推送的主线程占用约 10%
 
 ## 发布
 
-1. 改 `theme.json` 的 `version`（比如 `1.0.2`），提交到 main
-2. 在 GitHub 仓库页右侧 **Releases → Draft a new release**，tag 填 `v1.0.2`（和 version 对上，前面加 v），点 **Publish release**
+1. 改 `theme.json` 的 `version`（比如 `1.0.3`），提交到 main
+2. 在 GitHub 仓库页右侧 **Releases → Draft a new release**，tag 填 `v1.0.3`（和 version 对上，前面加 v），点 **Publish release**
 
-`.github/workflows/release.yml` 会自动检查 tag 与 `version` 一致（不一致时面板的一键更新会每次都重装），打包、校验 gzip 尾部，然后把 `theme.tar.gz` 上传到这个 release。也可以直接推送 tag：`git tag v1.0.2 && git push origin v1.0.2`，效果相同。
+`.github/workflows/release.yml` 会自动检查 tag 与 `version` 一致（不一致时面板的一键更新会每次都重装），打包、校验 gzip 尾部，然后把 `theme.tar.gz` 上传到这个 release。也可以直接推送 tag：`git tag v1.0.3 && git push origin v1.0.3`，效果相同。
 
 本地打包：`sh tools/pack.sh`。
 
@@ -149,7 +151,7 @@ node --test tools/test-startup.mjs
 
 - 只用同源的 `/api/me`、`/api/nodes`、`/api/nodes/{id}/metrics`、`/api/ws`、`/api/themes/kerf/config`
 - `/api/ws?gzip` 收压缩帧，按到达顺序逐帧解压；10 秒没有新帧当作断流重连；连不上（含满额 503）时每 5 秒轮询 `/api/nodes`，并定时重试 WebSocket
-- 页面切到后台时断开推送、停止轮询，切回前台立即请求一次并重连
+- 切到后台即停轮询和推送处理，已收到数据的连接最多保留 8 秒，离开页面则立即断开。切回前台合并重复的恢复事件，刷新一次节点。复用连接时先等节点请求通过权限检查，再接收推送。连接失效时自动重连
 - 到期天数用 `expires_in`、离线时长用 `last_seen_ago`，旧 hub 没有这两个字段时才用浏览器时钟自算
 - 节点上报的字符串、分组名、公开备注、主题设置全部按纯文本渲染
 - 节点指标缺失或格式不对时只把这个节点当作「不可用」，不影响其它节点
