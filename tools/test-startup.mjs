@@ -25,7 +25,7 @@ function gate() {
   return { wait: promise, release: resolve }
 }
 
-async function open(t, { held = [], isPublic = true, offline = false, authed = false, path: start = '/', layout, config = {}, node = {} } = {}) {
+async function open(t, { held = [], isPublic = true, offline = false, authed = false, path: start = '/', layout, config = {}, node = {}, historyData } = {}) {
   const page = await browser.newPage({
     viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true,
     locale: 'zh-CN', timezoneId: 'Asia/Shanghai', serviceWorkers: 'block'
@@ -63,6 +63,7 @@ async function open(t, { held = [], isPublic = true, offline = false, authed = f
       if (path === theme) return route.fulfill({ json: { ...settings, ...(layout && { layout, show_latency: true }), ...config } })
       if (path === nodes) return route.fulfill({ json: { nodes: [{ id: 'delta', name: f.name, online: !!layout, ...node }] } })
       if (path === '/api/nodes/delta/metrics') {
+        if (historyData) return route.fulfill({ json: historyData })
         const ts = Math.floor(Date.now() / 1000)
         return route.fulfill({ json: { metrics: [], probes: { 1: '电信' }, loss: { 1: 0 },
           ping: [30, 32].map((latency, i) => ({ task_id: 1, latency, ts: ts - 60 * (1 - i) })) } })
@@ -273,6 +274,62 @@ for (const layout of ['list', 'cards', 'rings', 'table', 'map']) {
   })
 }
 
+test('all five layouts distinguish IPv6, timeouts and fractional packet loss', async t => {
+  const ts = Math.floor(Date.now() / 1000)
+  const historyData = {
+    probes: { 1: '联通', 2: '联通V6', 3: '教育网' },
+    loss: { 1: 0.03, 2: 0.8, 3: 2.5 },
+    ping: [
+      { task_id: 1, ts: ts - 60, latency: 78 }, { task_id: 1, ts, latency: null },
+      { task_id: 2, ts, latency: 120 }, { task_id: 3, ts, latency: 1000 }
+    ]
+  }
+  const { page } = await open(t, { layout: 'list', historyData })
+  for (const mode of ['list', 'cards', 'rings', 'table', 'map']) {
+    if (mode !== 'list') {
+      await page.locator('#view-toggle').tap()
+      await page.locator('[data-view=' + mode + ']').tap()
+    }
+    const cards = mode === 'cards' || mode === 'rings'
+    const probes = page.locator('#node-results[data-layout=' + mode + '] ' + (cards ? '.lat-row' : '.lane'))
+    await probes.nth(2).waitFor()
+    assert.deepEqual(await probes.locator(cards ? '.nm' : '.k').allTextContents(), ['联通', '联通V6', '教育网'])
+    assert.deepEqual((await probes.locator(cards ? '.loss' : 'i:not(.halo)').allTextContents()).map(s => s.replace(/^·/, '')),
+      ['<0.1%', '0.8%', '2.5%'])
+    assert.equal(await probes.first().locator(cards ? '.ms' : 'b').textContent(), '超时')
+    assert.equal(await probes.locator('.spark-w').count(), 3)
+    await page.evaluate(() => document.fonts.ready)
+    for (const width of [360, 375, 393, 412, 430]) {
+      await page.setViewportSize({ width, height: 844 })
+      const clipped = await probes.locator(cards ? '.nm,.ms,.loss' : '.k,.v').evaluateAll(els =>
+        els.filter(el => el.scrollWidth > el.clientWidth + 1).map(el => el.textContent))
+      assert.deepEqual(clipped, [], mode + ' ' + width + 'px')
+    }
+  }
+})
+
+test('browser forward opens the detail at the top without inheriting list scroll', async t => {
+  const f = await open(t, { layout: 'rings' })
+  const card = f.page.locator('#node-results article.card').filter({ hasText: name })
+  const { page } = f
+  await card.waitFor()
+  f.socket.send(JSON.stringify({ nodes: [
+    ...Array.from({ length: 7 }, (_, i) => ({ id: i + 1, name: 'Test-' + i, online: false })),
+    { id: 'delta', name, online: true }
+  ] }))
+  await page.locator('article.card').nth(7).waitFor()
+  await card.scrollIntoViewIfNeeded()
+  await card.locator('.lat-row').first().tap()
+  const tab = page.locator('[data-k=ping][aria-pressed=true]')
+  await tab.waitFor()
+  await page.goBack()
+  await card.waitFor()
+  await page.waitForFunction(() => scrollY > 100)
+  await page.goForward()
+  await tab.waitFor()
+  assert.equal(await page.evaluate(() => scrollY), 0)
+})
+
 test('320px list keeps a usable target even with only one probe', async t => {
   const { page } = await open(t, { layout: 'list' })
   await page.setViewportSize({ width: 320, height: 568 })
@@ -432,7 +489,7 @@ test('group selection survives rotation and long strings stay within the phone v
   assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390)
 })
 
-test('the compact summary ignores the removed preference and totals billed usage per group', async t => {
+test('the compact summary totals each direction per group independently of billing', async t => {
   const gb = 1024 ** 3
   const f = await open(t, { config: { summary_style: 'kerf' } })
   const summary = f.page.locator('.home-summary')
@@ -440,7 +497,7 @@ test('the compact summary ignores the removed preference and totals billed usage
   await row(f.page).waitFor()
   assert.deepEqual(await summary.locator('.summary-item > :first-child').allTextContents(),
     ['服务器', '累计流量', '实时速度', '本期流量'])
-  assert.equal(await values.last().textContent(), '—')
+  assert.equal(await values.last().textContent(), '↓ —|↑ —')
   const nodes = [
     { id: 'a', name: 'A', group: 'east', online: true, month_used: gb, month_rx: 50 * gb, month_tx: gb },
     ...['up', 'down', 'max', 'sum'].map((traffic_mode, i) => ({
@@ -449,12 +506,15 @@ test('the compact summary ignores the removed preference and totals billed usage
     }))
   ]
   f.socket.send(JSON.stringify({ nodes }))
-  await values.last().filter({ hasText: '14.0 GB' }).waitFor()
-  assert.deepEqual(await values.allTextContents(), ['在线 1|离线 4', '↓ 36.0 GB|↑ 32.0 GB', '↓ —|↑ —', '14.0 GB'])
+  const period = values.last()
+  await period.filter({ hasText: '58.0 GB' }).waitFor()
+  assert.deepEqual(await values.allTextContents(), ['在线 1|离线 4', '↓ 36.0 GB|↑ 32.0 GB', '↓ —|↑ —', '↓ 58.0 GB|↑ 13.0 GB'])
   await f.page.locator('.tab[data-sel="east"]').tap()
-  await values.last().filter({ hasText: '1.00 GB' }).waitFor()
-  f.socket.send(JSON.stringify({ nodes: [{ ...nodes[0], month_used: 0 }, ...nodes.slice(1)] }))
-  await values.last().filter({ hasText: '0 B' }).waitFor()
+  await period.filter({ hasText: '↓ 50.0 GB|↑ 1.00 GB' }).waitFor()
+  f.socket.send(JSON.stringify({ nodes: [{ ...nodes[0], month_rx: 0, month_tx: null }, ...nodes.slice(1)] }))
+  await period.filter({ hasText: '↓ 0 B|↑ —' }).waitFor()
+  f.socket.send(JSON.stringify({ nodes: [{ ...nodes[0], month_rx: null, month_tx: 0 }, ...nodes.slice(1)] }))
+  await period.filter({ hasText: '↓ —|↑ 0 B' }).waitFor()
 })
 
 test('summary values stay on one line and share column centers at phone and desktop widths', async t => {
@@ -462,8 +522,9 @@ test('summary values stay on one line and share column centers at phone and desk
     disk_total: 1, disk_used: 1, net_rx: 1023 * 1024, net_tx: 1023 * 1024, total_rx: 1, total_tx: 1,
     month_rx: 1, month_tx: 1, tcp: 0, udp: 0, procs: 1, load: [0, 0, 0] }
   const { page } = await open(t, { node: { online: true, metrics, total_rx: 4.56 * 1024 ** 4,
-    total_tx: 2.40 * 1024 ** 4, month_used: 2 ** 32 } })
+    total_tx: 2.40 * 1024 ** 4, month_rx: 2.7 * 1024 ** 4, month_tx: 716 * 1024 ** 3, month_used: 2 ** 32 } })
   await page.locator('.home-summary .summary-values').filter({ hasText: '↑ 1023 KB/s' }).waitFor()
+  assert.equal(await page.locator('.summary-values').last().textContent(), '↓ 2.70 TB|↑ 716 GB')
   await page.evaluate(() => document.fonts.ready)
   for (const width of [320, 360, 375, 390, 393, 414, 430, 767, 768, 820, 840, 1366]) {
     await page.setViewportSize({ width, height: 844 })
@@ -472,7 +533,8 @@ test('summary values stay on one line and share column centers at phone and desk
       const values = item.lastElementChild
       const left = values.firstElementChild.getBoundingClientRect().left
       const right = values.lastElementChild.getBoundingClientRect().right
-      return { x: (box.left + box.right) / 2, y: box.top, margin: Math.min(left - box.left, box.right - right),
+      return { x: (box.left + box.right) / 2, y: box.top, bar: values.querySelector('i').getBoundingClientRect().left,
+        margin: Math.min(left - box.left, box.right - right),
         lines: values.clientHeight / parseFloat(getComputedStyle(values).lineHeight) }
     }))
     assert.ok(cells.length === 4 && cells.every(c => c.margin >= 0 && c.lines === 1), width + ' ' + JSON.stringify(cells))
@@ -483,6 +545,7 @@ test('summary values stay on one line and share column centers at phone and desk
       assert.ok(a.y < c.y)
       assert.equal(a.x, c.x)
       assert.equal(b.x, d.x)
+      assert.ok(Math.abs(b.bar - d.bar) <= 1)
     } else assert.equal(a.y, c.y)
   }
 })

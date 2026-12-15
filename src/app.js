@@ -127,7 +127,12 @@ const size = (n) => bytes(n).replace(/\.0+ /, " ")
 // Only a single node's billed traffic uses its provider's unit convention.
 const trafficBytes = (node, value) => bytes(value, undefined, node.traffic_base === 1000 ? 1000 : 1024)
 const rate = (n) => `${bytes(n)}/s`
-const rateShort = (n) => (!(n >= 1024) ? `${Math.round(n || 0)}B` : bytes(n, n >= 1024 * 100 ? 0 : 1).replace(" ", "").replace(/([KMGTP])B$/, "$1")) + "/s"
+function rateShort(n) {
+  if (!(n >= 1024)) return `${Math.round(n || 0)}B/s`
+  // 99.99 KB rounds to 100.0 KB. Keep the same width as 100 KB.
+  const short = bytes(n, n >= 1024 * 100 ? 0 : 1).replace(/^100\.0 /, "100 ")
+  return short.replace(" ", "").replace(/([KMGTP])B$/, "$1") + "/s"
+}
 const pct = (v, d = 1) => (typeof v === "number" && Number.isFinite(v) ? `${v.toFixed(d)}%` : "—")
 const ratio = (a, b) => (b > 0 ? (a / b) * 100 : null)
 
@@ -592,15 +597,18 @@ function restoreHome(scroll = homeScroll, anchor = homeAnchor) {
   if (settle) setTimeout(() => list.classList.remove("settle"), 600)
 }
 window.addEventListener("popstate", () => {
-  const backHome = parseRoute().name === "home" && homeScroll != null && !home
+  const intoNode = parseRoute().name === "node"
+  const backHome = !intoNode && homeScroll != null && !home
   // the list is being put back as it was: its rows do not make an entrance again
   quietHome = backHome
   swap(() => {
     route()
     if (backHome && home) restoreHome()
+    else if (intoNode) window.scrollTo({ top: 0, behavior: "instant" })
   }, null, () => {
     // back on the list, the title shrinks into the name it came from
-    const item = backHome && homeAnchor && (home?.cards.get(homeAnchor.id) || home?.rows.get(homeAnchor.id))
+    if (!backHome || !homeAnchor) return null
+    const item = home?.cards.get(homeAnchor.id) || home?.rows.get(homeAnchor.id)
     return item?.el.__nameEl
   })
 })
@@ -639,7 +647,7 @@ function arrange(nodes) {
 
 function summarize(nodes) {
   let online = 0, reporting = 0, rx = 0, tx = 0
-  let totalRx = null, totalTx = null, month = null
+  let totalRx = null, totalTx = null, monthRx = null, monthTx = null, month = null
   for (const n of nodes) {
     if (n.online) online++
     if (n.online && n.metrics) {
@@ -647,14 +655,18 @@ function summarize(nodes) {
       rx += n.metrics.net_rx
       tx += n.metrics.net_tx
     }
-    // The hub keeps cumulative counters even for offline nodes. Billing-period
-    // usage follows the operator's traffic mode and is a separate figure.
+    // The hub retains both directions for offline nodes. Billed usage can
+    // count only one direction, so never infer either counter from it.
     if (isNum(n.total_rx)) totalRx = (totalRx ?? 0) + n.total_rx
     if (isNum(n.total_tx)) totalTx = (totalTx ?? 0) + n.total_tx
+    const down = n.month_rx ?? n.metrics?.month_rx
+    const up = n.month_tx ?? n.metrics?.month_tx
+    if (isNum(down)) monthRx = (monthRx ?? 0) + down
+    if (isNum(up)) monthTx = (monthTx ?? 0) + up
     const used = monthUsed(n)
     if (used != null) month = (month ?? 0) + used
   }
-  return { total: nodes.length, online, offline: nodes.length - online, reporting, rx, tx, totalRx, totalTx, month }
+  return { total: nodes.length, online, offline: nodes.length - online, reporting, rx, tx, totalRx, totalTx, monthRx, monthTx, month }
 }
 
 function homeSummary(r) {
@@ -662,12 +674,12 @@ function homeSummary(r) {
   const field = key => h("span", { ref: el => (r.stats[key] = el) })
   const item = (label, first, second) => h("div", { class: "summary-item" },
     h("div", { text: label }), h("div", { class: "summary-values" },
-      field(first), second ? [h("i", { text: "|", "aria-hidden": true }), field(second)] : null))
+      field(first), h("i", { text: "|", "aria-hidden": true }), field(second)))
   return h("div", { class: "home-summary" },
     item("服务器", "online", "offline"),
     item("累计流量", "totalRx", "totalTx"),
     item("实时速度", "rx", "tx"),
-    item("本期流量", "month"))
+    item("本期流量", "monthRx", "monthTx"))
 }
 
 function updateSummary(stats, sum) {
@@ -679,7 +691,8 @@ function updateSummary(stats, sum) {
   setText(stats.totalTx, `↑ ${bytes(sum.totalTx)}`)
   setText(stats.rx, `↓ ${rx}`)
   setText(stats.tx, `↑ ${tx}`)
-  setText(stats.month, bytes(sum.month))
+  setText(stats.monthRx, `↓ ${bytes(sum.monthRx)}`)
+  setText(stats.monthTx, `↑ ${bytes(sum.monthTx)}`)
 }
 
 /* ════════════════════════ shell: header, banner, footer ════════════════════════ */
@@ -814,6 +827,8 @@ function chooseView(value) {
     updateHome()
     if (anchor && currentView() !== "map") restoreHome(scroll, anchor)
     else if (old < 50) r.results.scrollIntoView({ behavior: "instant" })
+    // WebKit can clamp the page scroll while the result list is empty.
+    else if (scrollY !== scroll) window.scrollTo({ top: scroll, behavior: "instant" })
   }
   if (atTop) section.scrollIntoView({ behavior: "instant" })
 }
@@ -1510,9 +1525,9 @@ function summarizePing(d) {
   const loss = d.loss && typeof d.loss === "object" ? d.loss : null
   // in the order the operator arranged the probes
   return [...new Set(ping.map((p) => p.task_id))].map((id) => {
-    const vals = ping.filter((p) => p.task_id === id).map((p) => (typeof p.latency === "number" ? p.latency : null))
-    let last = null
-    for (let i = vals.length - 1; i >= 0; i--) if (vals[i] != null) { last = vals[i]; break }
+    const vals = ping.filter((p) => p.task_id === id).map((p) => (isNum(p.latency) ? p.latency : null))
+    // A timeout in the latest bucket supersedes the previous good reading.
+    const last = vals[vals.length - 1]
     return { id, name: String(probes[id] ?? `探测 ${id}`), vals, last, loss: loss ? Number(loss[id]) || 0 : null }
   })
 }
@@ -1575,9 +1590,13 @@ let sparkSeq = 0
 function sparkline(vals, { w = 64, h = 18, motion = null } = {}) {
   const animated = motion && !calm.matches
   const svg = s("svg", { class: `spark${animated ? ` ${motion}` : ""}`, viewBox: `0 0 ${w} ${h}`, preserveAspectRatio: "none", "aria-hidden": true })
+  // Keep the same track height on WebKit even with no drawable line.
+  const wrap = document.createElement("span")
+  wrap.className = "spark-w"
+  wrap.append(svg)
   // bucket
   const N = Math.min(28, vals.length)
-  if (N < 2) return svg
+  if (N < 2) return wrap
   const bucket = []
   for (let i = 0; i < N; i++) {
     const part = vals.slice(Math.floor((i * vals.length) / N), Math.floor(((i + 1) * vals.length) / N))
@@ -1591,7 +1610,7 @@ function sparkline(vals, { w = 64, h = 18, motion = null } = {}) {
     return near.reduce((a, b) => a + b, 0) / near.length
   })
   const nums = sm.filter((v) => v != null)
-  if (nums.length < 2) return svg
+  if (nums.length < 2) return wrap
   let lo = Math.min(...nums), hi = Math.max(...nums)
   if (hi - lo < 10) { const mid = (hi + lo) / 2; lo = mid - 5; hi = mid + 5 }
   const pad = 2
@@ -1630,14 +1649,11 @@ function sparkline(vals, { w = 64, h = 18, motion = null } = {}) {
   bucket.forEach((v, i) => {
     if (v == null) svg.append(s("path", { class: "miss", d: `M${X(i).toFixed(2)},${h - 3}V${h}` }))
   })
-  const last = sm[N - 1]
+  const last = vals[vals.length - 1] == null ? null : sm[N - 1]
   if (animated) setTimeout(() => svg.classList.remove(motion), 1800)
   // The ring around the latest reading is an HTML element over the line, scaled
   // and faded: the compositor animates that without repainting the chart.
   // (`h` is the height here, so the elements are made by hand)
-  const wrap = document.createElement("span")
-  wrap.className = "spark-w"
-  wrap.append(svg)
   if (last != null) {
     svg.append(s("path", { class: "dot", d: `M${X(N - 1).toFixed(2)},${Y(last).toFixed(2)}l0,0` }))
     const ring = document.createElement("i")
@@ -1728,14 +1744,14 @@ function makeCard(node, rings = false) {
   seenObserver?.observe(el)
   if (!seenObserver) onScreen.add(node.id)
 
-  let latKey = ""
+  let lastRows
   let featsKey = ""
   const drawLat = () => {
     const rows = wants() ? pingCache.get(cur.id)?.rows : null
-    const key = rows ? JSON.stringify(rows.map((r) => [r.name, r.last, r.loss, r.vals.length, r.vals[r.vals.length - 1]])) : "none"
-    if (key === latKey) return
-    const drawn = latKey !== "" && latKey !== "none"
-    latKey = key
+    // A fresh probe fetch replaces the cached rows. Live metrics don't.
+    if (rows === lastRows) return
+    const drawn = !!lastRows?.length
+    lastRows = rows
     ref.lat.hidden = !rows || rows.length === 0
     clear(ref.lat)
     if (!rows) return
@@ -1745,9 +1761,9 @@ function makeCard(node, rings = false) {
       ref.lat.append(h("div", { class: "lat-row" },
         h("span", { class: "nm", text: r.name }),
         sparkline(r.vals, { w: 160, h: 18, motion: drawn ? "shift" : "draw" }),
-        h("span", { class: "ms", text: r.last == null ? "超时" : `${Math.round(r.last)} ms` }),
+        h("span", { class: r.last == null ? "ms bad" : "ms", text: r.last == null ? "超时" : `${Math.round(r.last)} ms` }),
         h("span", { class: lossCls, title: "最近 1 小时丢包率",
-          text: r.loss == null ? "" : r.loss === 0 ? "0%" : r.loss < 1 ? "<1%" : `${Math.round(r.loss)}%` })))
+          text: r.loss == null ? "" : lossText(r.loss) })))
     }
     if (rows.length > MAX) ref.lat.append(h("div", { class: "lat-more", text: `另有 ${rows.length - MAX} 条线路，在详情里查看` }))
   }
@@ -1822,14 +1838,20 @@ function makeCard(node, rings = false) {
    the middle (name, last hour's line, latest ms), ↓ ↑ stacked on the right ── */
 
 /** A window's loss: 0%, 0.5%, 3%, 12% — one decimal only below ten. */
-// some loss, to one decimal like the list: 0.4%, 8%; never rounded down to 0
-const lossShown = (l) => (l < 0.1 ? "<0.1%" : lossText(l))
-const lossText = (l) => (l == null ? "—" : l === 0 ? "0%" : l < 10 ? `${(Math.round(l * 10) / 10).toString()}%` : `${Math.round(l)}%`)
+function lossText(l) {
+  if (l == null) return "—"
+  if (l === 0) return "0%"
+  if (l < 0.1) return "<0.1%"
+  return `${l < 10 ? Math.round(l * 10) / 10 : Math.round(l)}%`
+}
 
 /** A probe's name cut to fit a column: the carrier when it names one, else its start. */
 function probeShort(name) {
   const carrier = /电信|联通|移动|广电|教育网|CT|CU|CM/i.exec(name)
-  if (carrier) return carrier[0].toUpperCase()
+  if (carrier) {
+    const version = /v([46])(?!\d)/i.exec(name)
+    return carrier[0].toUpperCase() + (version ? "V" + version[1] : "")
+  }
   return [...name].slice(0, /[\u4e00-\u9fff]/.test(name) ? 2 : 4).join("")
 }
 
@@ -1889,13 +1911,13 @@ function makeRow(node, table = false) {
   el.__wantsPing = wants
   seenObserver?.observe(el)
   if (!seenObserver) onScreen.add(node.id)
-  let latKey = ""
+  let lastRows
   const lanes = new Map()
   const drawLat = () => {
-    const rows = wants() ? pingCache.get(cur.id)?.rows?.slice(0, 3) : null
-    const key = rows ? JSON.stringify(rows.map((r) => [r.name, r.last, r.loss, r.vals.length, r.vals[r.vals.length - 1]])) : "none"
-    if (key === latKey) return
-    latKey = key
+    const current = wants() ? pingCache.get(cur.id)?.rows : null
+    if (current === lastRows) return
+    lastRows = current
+    const rows = current?.slice(0, 3)
     if (!rows || !rows.length) { clear(ref.lat); lanes.clear(); return }
     const ids = rows.map((r) => r.id)
     for (const id of [...lanes.keys()]) if (!ids.includes(id)) { lanes.get(id).el.remove(); lanes.delete(id) }
@@ -1908,7 +1930,7 @@ function makeRow(node, table = false) {
         lanes.set(r.id, lane)
       }
       place(ref.lat, lane.el, rows.indexOf(r))
-      const sig = JSON.stringify([r.vals.length, r.vals[r.vals.length - 1], r.vals[0]])
+      const sig = JSON.stringify(r.vals)
       if (sig !== lane.sig) {
         lane.sparkAt.replaceChildren(sparkline(r.vals, { w: 160, h: 14, motion: lane.sig ? "shift" : "draw" }))
         lane.sig = sig
@@ -2417,7 +2439,7 @@ function drawShareCard(r, n, lines, range) {
     text(`延迟 · ${range}`, P, y + 6, `500 14px ${SANS}`, C.ink)
     // every line ends at one place, a gap before the longest figures
     g.font = `13px ${MONO}`
-    const widest = Math.max(...lines.map((x) => g.measureText(`${x.vals.some((q) => q != null) ? "000 ms" : "超时"}${x.loss > 0 ? ` · 丢 ${lossShown(x.loss)}` : ""}`).width))
+    const widest = Math.max(...lines.map((x) => g.measureText(`${x.vals.some((q) => q != null) ? "000 ms" : "超时"}${x.loss > 0 ? ` · 丢 ${lossText(x.loss)}` : ""}`).width))
     const lineEnd = W - P - Math.max(100, widest + 28)
     y += 34
     lines.forEach((x, i) => {
@@ -2430,7 +2452,7 @@ function drawShareCard(r, n, lines, range) {
       for (let k = 0; k < got.length; k += step) vals.push(avg(got.slice(k, k + step)))
       // the range's average, as the legend on the page gives it
       const mean = got.length ? avg(got) : null
-      const loss = x.loss > 0 ? ` · 丢 ${lossShown(x.loss)}` : ""
+      const loss = x.loss > 0 ? ` · 丢 ${lossText(x.loss)}` : ""
       const label = `${mean == null ? "超时" : `${Math.round(mean)} ms`}${loss}`
       g.font = `13px ${MONO}`
       if (vals.length > 1) {
@@ -2605,7 +2627,7 @@ function drawPing(d) {
           on: { click: () => { off ? hiddenProbes.delete(x.id) : hiddenProbes.add(x.id); render() } } },
           h("i", { style: { background: x.color, opacity: x.dash ? ".6" : "1" } }),
           x.name,
-          h("em", { text: `${x.avg == null ? "—" : Math.round(x.avg) + " ms"}${x.loss > 0 ? ` · 丢 ${lossShown(x.loss)}` : ""}` }))
+          h("em", { text: `${x.avg == null ? "—" : Math.round(x.avg) + " ms"}${x.loss > 0 ? ` · 丢 ${lossText(x.loss)}` : ""}` }))
       })))
     const beats = beatStrip(visible)
     if (beats) box.append(beats)
