@@ -1,0 +1,201 @@
+{
+  "name": "Kerf",
+  "short": "kerf",
+  "description": "黑白极简，细线断笔标题字，终端式实时报告",
+  "version": "1.0.0",
+  "author": "wxte",
+  "url": "https://github.com/wxte/monitor-theme-kerf",
+  "config": [
+    {
+      "type": "title",
+      "label": "首页"
+    },
+    {
+      "key": "hero_title",
+      "type": "string",
+      "label": "大标题",
+      "default": "",
+      "help": "留空则显示站点名称"
+    },
+    {
+      "key": "hero_subtitle",
+      "type": "text",
+      "label": "副标题",
+      "default": "实时服务器状态，每 2 秒刷新一次。"
+    },
+    {
+      "key": "notice",
+      "type": "text",
+      "label": "公告",
+      "default": "",
+      "help": "显示在大标题上方，留空不显示"
+    },
+    {
+      "key": "show_map",
+      "type": "boolean",
+      "label": "显示点阵世界地图",
+      "default": true,
+      "help": "大标题下方的点阵地图，有节点的国家亮起来"
+    },
+    {
+      "key": "show_terminal",
+      "type": "boolean",
+      "label": "显示终端报告",
+      "default": true,
+      "help": "大标题下方按实时流量排列的节点报告"
+    },
+    {
+      "key": "terminal_rows",
+      "type": "number",
+      "label": "终端报告行数",
+      "default": 5,
+      "min": 1,
+      "max": 20
+    },
+    {
+      "key": "terminal_input",
+      "type": "boolean",
+      "label": "终端可以输入命令",
+      "default": true,
+      "help": "终端底部多一行输入：sort cpu、grep jp、top 10 等，用来排序和筛选下面的节点；输入 help 查看全部"
+    },
+    {
+      "type": "title",
+      "label": "节点显示"
+    },
+    {
+      "key": "layout",
+      "type": "select",
+      "label": "默认节点布局",
+      "help": "访客可在右上角切换视图，选择只保存在当前浏览器。",
+      "default": "cards",
+      "options": [
+        {
+          "value": "cards",
+          "label": "卡片"
+        },
+        {
+          "value": "rings",
+          "label": "环形图"
+        },
+        {
+          "value": "list",
+          "label": "列表"
+        },
+        {
+          "value": "table",
+          "label": "表格"
+        },
+        {
+          "value": "map",
+          "label": "地图"
+        }
+      ]
+    },
+    {
+      "key": "summary_style",
+      "type": "select",
+      "label": "节点统计",
+      "default": "compact",
+      "options": [
+        { "value": "compact", "label": "精简 · 服务器、累计流量、实时速度" },
+        { "value": "kerf", "label": "Kerf · 在线节点、实时下行、实时上行、本期流量" }
+      ]
+    },
+    {
+      "key": "country_style",
+      "type": "select",
+      "label": "国家显示",
+      "default": "text",
+      "options": [
+        {
+          "value": "text",
+          "label": "文字（JP）"
+        },
+        {
+          "value": "color",
+          "label": "彩色国旗"
+        },
+        {
+          "value": "grey",
+          "label": "灰色国旗"
+        }
+      ]
+    },
+    {
+      "key": "show_price",
+      "type": "boolean",
+      "label": "显示价格",
+      "default": true
+    },
+    {
+      "key": "show_latency",
+      "type": "boolean",
+      "label": "显示延迟",
+      "default": true,
+      "help": "在节点旁显示最近 1 小时的延迟、丢包率和折线。点延迟区域可查看历史。"
+    },
+    {
+      "key": "show_specs",
+      "type": "boolean",
+      "label": "显示规格清单",
+      "default": false,
+      "help": "在卡片和环形图底部列出 CPU 型号、内存、磁盘、网速、系统、运行时间和到期日。"
+    },
+    {
+      "key": "show_expiry",
+      "type": "boolean",
+      "label": "到期提醒",
+      "default": true,
+      "help": "7 天内到期或已过期时在卡片上提示，到期日期在节点详情里"
+    },
+    {
+      "type": "title",
+      "label": "配色"
+    },
+    {
+      "key": "accent",
+      "type": "select",
+      "label": "强调色",
+      "default": "mono",
+      "help": "折线、图表主线、地图上的节点和终端光标用这个颜色，其余保持黑白",
+      "options": [
+        {
+          "value": "mono",
+          "label": "黑白（默认）"
+        },
+        {
+          "value": "green",
+          "label": "绿"
+        },
+        {
+          "value": "blue",
+          "label": "蓝"
+        },
+        {
+          "value": "amber",
+          "label": "琥珀"
+        },
+        {
+          "value": "violet",
+          "label": "紫"
+        },
+        {
+          "value": "rose",
+          "label": "玫红"
+        }
+      ]
+    },
+    {
+      "type": "title",
+      "label": "页脚"
+    },
+    {
+      "key": "footer_text",
+      "type": "string",
+      "label": "页脚说明",
+      "default": "",
+      "help": "显示在页脚站点名下方，留空不显示"
+    }
+  ]
+}
