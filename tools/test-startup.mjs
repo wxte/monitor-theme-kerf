@@ -363,10 +363,65 @@ test('node traffic follows the provider while aggregate traffic stays binary', a
   await spec.filter({ hasText: '466 GB / 931 GB' }).waitFor()
 })
 
+test('the compact summary ignores the removed preference and totals billed usage per group', async t => {
+  const gb = 1024 ** 3
+  const f = await open(t, { config: { summary_style: 'kerf' } })
+  const summary = f.page.locator('.home-summary')
+  const values = summary.locator('.summary-values')
+  await row(f.page).waitFor()
+  assert.deepEqual(await summary.locator('.summary-item > :first-child').allTextContents(),
+    ['服务器', '累计流量', '实时速度', '本期流量'])
+  assert.equal(await values.last().textContent(), '—')
+  const nodes = [
+    { id: 'a', name: 'A', group: 'east', online: true, month_used: gb, month_rx: 50 * gb, month_tx: gb },
+    ...['up', 'down', 'max', 'sum'].map((traffic_mode, i) => ({
+      id: i + 1, name: 'B' + i, group: 'west', online: false, traffic_mode,
+      total_rx: 9 * gb, total_tx: 8 * gb, month_rx: 2 * gb, month_tx: 3 * gb
+    }))
+  ]
+  f.socket.send(JSON.stringify({ nodes }))
+  await values.last().filter({ hasText: '14.0 GB' }).waitFor()
+  assert.deepEqual(await values.allTextContents(), ['在线 1|离线 4', '↓ 36.0 GB|↑ 32.0 GB', '↓ —|↑ —', '14.0 GB'])
+  await f.page.locator('.tab[data-sel="east"]').tap()
+  await values.last().filter({ hasText: '1.00 GB' }).waitFor()
+  f.socket.send(JSON.stringify({ nodes: [{ ...nodes[0], month_used: 0 }, ...nodes.slice(1)] }))
+  await values.last().filter({ hasText: '0 B' }).waitFor()
+})
+
+test('summary values stay on one line and share column centers at phone and desktop widths', async t => {
+  const metrics = { uptime: 1, cpu: 1, mem_total: 1, mem_used: 1, swap_total: 0, swap_used: 0,
+    disk_total: 1, disk_used: 1, net_rx: 1023 * 1024, net_tx: 1023 * 1024, total_rx: 1, total_tx: 1,
+    month_rx: 1, month_tx: 1, tcp: 0, udp: 0, procs: 1, load: [0, 0, 0] }
+  const { page } = await open(t, { node: { online: true, metrics, total_rx: 4.56 * 1024 ** 4,
+    total_tx: 2.40 * 1024 ** 4, month_used: 2 ** 32 } })
+  await page.locator('.home-summary .summary-values').filter({ hasText: '↑ 1023 KB/s' }).waitFor()
+  await page.evaluate(() => document.fonts.ready)
+  for (const width of [320, 360, 375, 390, 393, 414, 430, 767, 768, 820, 840, 1366]) {
+    await page.setViewportSize({ width, height: 844 })
+    const cells = await page.locator('.summary-item').evaluateAll(items => items.map(item => {
+      const box = item.getBoundingClientRect()
+      const values = item.lastElementChild
+      const left = values.firstElementChild.getBoundingClientRect().left
+      const right = values.lastElementChild.getBoundingClientRect().right
+      return { x: (box.left + box.right) / 2, y: box.top, margin: Math.min(left - box.left, box.right - right),
+        lines: values.clientHeight / parseFloat(getComputedStyle(values).lineHeight) }
+    }))
+    assert.ok(cells.length === 4 && cells.every(c => c.margin >= 0 && c.lines === 1), width + ' ' + JSON.stringify(cells))
+    const [a, b, c, d] = cells
+    assert.equal(a.y, b.y)
+    assert.equal(c.y, d.y)
+    if (width <= 767) {
+      assert.ok(a.y < c.y)
+      assert.equal(a.x, c.x)
+      assert.equal(b.x, d.x)
+    } else assert.equal(a.y, c.y)
+  }
+})
+
 test('invalid data is distinguished from waiting for the first report', async t => {
-  const f = await open(t, { node: { online: true, metrics: { cpu: 'broken' } }, config: { summary_style: 'kerf' } })
+  const f = await open(t, { node: { online: true, metrics: { cpu: 'broken' } } })
   await row(f.page).filter({ hasText: '指标暂不可用' }).waitFor()
-  assert.equal(await f.page.locator('.stats.home .stat').count(), 4)
+  assert.equal(await f.page.locator('.home-summary .summary-item').count(), 4)
   f.socket.send(JSON.stringify({ nodes: [{ id: 'delta', name, online: true, metrics: null }] }))
   await row(f.page).filter({ hasText: '等待首次上报' }).waitFor()
 })

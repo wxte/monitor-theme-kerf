@@ -640,45 +640,35 @@ function summarize(nodes) {
     // usage follows the operator's traffic mode and is a separate figure.
     if (isNum(n.total_rx)) totalRx = (totalRx ?? 0) + n.total_rx
     if (isNum(n.total_tx)) totalTx = (totalTx ?? 0) + n.total_tx
-    if (isNum(n.month_used) || (isNum(n.month_rx) && isNum(n.month_tx))) month = (month ?? 0) + monthUsed(n)
+    const used = monthUsed(n)
+    if (used != null) month = (month ?? 0) + used
   }
   return { total: nodes.length, online, offline: nodes.length - online, reporting, rx, tx, totalRx, totalTx, month }
 }
 
 function homeSummary(r) {
   r.stats = {}
-  const field = (key, tag = "span", cls) => h(tag, { class: cls, ref: (el) => (r.stats[key] = el) })
-  if (state.config.summary_style === "kerf") {
-    const stat = (key, label) => h("div", { class: "stat" },
-      field(key, "div", "val"), h("div", { class: "lbl", text: label }))
-    return h("div", { class: "stats home", style: { marginBottom: "28px" } },
-      stat("online", "在线节点"), stat("rx", "实时下行"), stat("tx", "实时上行"), stat("month", "本期流量"))
-  }
-  const pair = (label, first, second) => h("div", { class: "summary-item" },
+  const field = key => h("span", { ref: el => (r.stats[key] = el) })
+  const item = (label, first, second) => h("div", { class: "summary-item" },
     h("div", { text: label }), h("div", { class: "summary-values" },
-      field(first), h("i", { text: "|", "aria-hidden": true }), field(second)))
+      field(first), second ? [h("i", { text: "|", "aria-hidden": true }), field(second)] : null))
   return h("div", { class: "home-summary" },
-    pair("服务器", "online", "offline"),
-    pair("累计流量", "totalRx", "totalTx"),
-    pair("实时速度", "rx", "tx"))
+    item("服务器", "online", "offline"),
+    item("累计流量", "totalRx", "totalTx"),
+    item("实时速度", "rx", "tx"),
+    item("本期流量", "month"))
 }
 
 function updateSummary(stats, sum) {
   const rx = sum.reporting ? rate(sum.rx) : "—"
   const tx = sum.reporting ? rate(sum.tx) : "—"
-  if (stats.month) {
-    setText(stats.online, state.nodes ? `${sum.online}/${sum.total}` : "—")
-    setText(stats.rx, rx)
-    setText(stats.tx, tx)
-    setText(stats.month, bytes(sum.month))
-    return
-  }
   setText(stats.online, `在线 ${state.nodes ? sum.online : "—"}`)
   setText(stats.offline, `离线 ${state.nodes ? sum.offline : "—"}`)
   setText(stats.totalRx, `↓ ${bytes(sum.totalRx)}`)
   setText(stats.totalTx, `↑ ${bytes(sum.totalTx)}`)
   setText(stats.rx, `↓ ${rx}`)
   setText(stats.tx, `↑ ${tx}`)
+  setText(stats.month, bytes(sum.month))
 }
 
 /* ════════════════════════ shell: header, banner, footer ════════════════════════ */
