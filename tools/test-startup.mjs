@@ -25,17 +25,27 @@ function gate() {
   return { wait: promise, release: resolve }
 }
 
-async function open(t, { held = [], isPublic = true, offline = false, authed = false, path: start = '/', layout, config = {}, node = {}, historyData, failOnce } = {}) {
+async function open(t, { held = [], isPublic = true, offline = false, authed = false, path: start = '/', layout, config = {}, node = {}, historyData, failOnce, standalone = false, freeze = false } = {}) {
   const page = await browser.newPage({
     viewport: { width: 390, height: 844 }, isMobile: true, hasTouch: true,
     locale: 'zh-CN', timezoneId: 'Asia/Shanghai', serviceWorkers: 'block'
   })
   page.setDefaultTimeout(4000)
+  if (standalone) await page.addInitScript(() => Object.defineProperty(navigator, 'standalone', { value: true }))
+  if (freeze) {
+    const startTime = Date.now()
+    await page.clock.install({ time: startTime })
+    await page.clock.pauseAt(startTime + 1000)
+  }
   const gates = new Map(held.map(p => [p, gate()]))
   const f = {
     page, offline, name, sockets: 0, requests: [], errors: [], failOnce,
     hold(path) { gates.set(path, gate()) },
     release(path) { gates.get(path)?.release(); gates.delete(path) },
+    async waitForSockets(n) {
+      for (let i = 0; f.sockets < n && i < 80; i++) await page.waitForTimeout(20)
+      assert.equal(f.sockets, n)
+    },
     count(path) { return f.requests.filter(p => p === path).length }
   }
   t.after(async () => {
@@ -138,6 +148,19 @@ test('slow identity and theme: main contains a visible loading state', async t =
   await row(page).waitFor()
 })
 
+for (const standalone of [false, true]) {
+  test(`${standalone ? 'home screen' : 'browser tab'} handles a 90ms theme delay`, async t => {
+    const f = await open(t, { held: [theme], layout: 'rings', standalone, freeze: true })
+    await f.waitForSockets(1)
+    await f.page.clock.fastForward(90)
+    const initial = await f.page.evaluate(() => document.querySelector('#node-results')?.dataset.layout || null)
+    assert.equal(initial, standalone ? 'list' : null)
+    f.release(theme)
+    await f.page.locator('#node-results[data-layout="rings"]').waitFor({ state: 'attached' })
+    await f.page.clock.resume()
+  })
+}
+
 test('public nodes render before a slow theme, then adopt its list layout and title', async t => {
   const f = await open(t, { held: [theme] })
   const { page } = f
@@ -227,8 +250,24 @@ test('visibility, network and page restoration together trigger one refresh and 
   assert.equal(f.sockets, sockets + 1)
 })
 
-test('brief switch keeps a healthy stream and ignores frames until the new snapshot', async t => {
-  const f = await open(t, { isPublic: false, authed: true })
+test('browser tab accepts a new live frame while the resume snapshot is still pending', async t => {
+  const f = await open(t)
+  await row(f.page).waitFor()
+  await live(f, 'Before tab switch')
+  await visible(f.page, false)
+  f.hold(nodes)
+  await visible(f.page, true)
+  await lifecycle(f.page, 'online')
+  await f.waitForSockets(2)
+  await live(f, 'Fresh on return')
+  f.release(nodes)
+  await f.page.waitForTimeout(150)
+  assert.ok(await row(f.page, 'Fresh on return').isVisible())
+  assert.equal(f.count(nodes), 2)
+})
+
+test('brief home screen switch keeps a healthy stream and ignores frames until the new snapshot', async t => {
+  const f = await open(t, { isPublic: false, authed: true, standalone: true })
   const { page } = f
   await row(page).waitFor()
   await live(f, 'Before switch')
@@ -276,7 +315,7 @@ test('pagehide and persisted pageshow recover even without a visibility event', 
 })
 
 test('a slow resume snapshot has its full timeout before replacing a retained stream', async t => {
-  const f = await open(t)
+  const f = await open(t, { standalone: true })
   await row(f.page).waitFor()
   await live(f, 'Before slow network')
   await visible(f.page, false)
@@ -292,7 +331,7 @@ test('a slow resume snapshot has its full timeout before replacing a retained st
 })
 
 test('a long suspension replaces an apparently open connection when timers were frozen', async t => {
-  const f = await open(t)
+  const f = await open(t, { standalone: true })
   await row(f.page).waitFor()
   await live(f, 'Live before long switch')
   await visible(f.page, false)
@@ -307,7 +346,7 @@ test('a long suspension replaces an apparently open connection when timers were 
 })
 
 test('session expiry during a brief app switch removes private data and stops refresh', async t => {
-  const f = await open(t, { isPublic: false, authed: true })
+  const f = await open(t, { isPublic: false, authed: true, standalone: true })
   await row(f.page).waitFor()
   await live(f, 'Private')
   await visible(f.page, false)

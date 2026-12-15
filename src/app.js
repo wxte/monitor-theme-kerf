@@ -43,6 +43,8 @@ const setText = (el, t) => { if (el && el.textContent !== t) el.textContent = t 
 
 /* ── motion ── */
 const calm = matchMedia("(prefers-reduced-motion: reduce)")
+// A narrow browser tab and a home screen app can have the same viewport.
+const standalone = () => navigator.standalone === true || matchMedia("(display-mode: standalone)").matches
 const motionOK = () => !calm.matches
 const NUM = /^([^\d-]*)(-?\d+(?:\.\d+)?)(.*)$/s
 // overshoots a little, then settles: the springy part of every animation here
@@ -519,7 +521,7 @@ function startStream({ onNodes, onError, onClosed }) {
     clearTimeout(silent)
     clearTimeout(closeTimer)
     poll = retry = silent = null
-    if (brief && syncInfo.mode === "live" && socket?.readyState === WebSocket.OPEN) {
+    if (brief && standalone() && syncInfo.mode === "live" && socket?.readyState === WebSocket.OPEN) {
       // An app switch or Control Center often lasts just a few seconds.
       keepUntil = Date.now() + 8_000
       closeTimer = setTimeout(disconnect, 8_000)
@@ -3038,9 +3040,10 @@ async function showDashboard(me, settings) {
       route()
     },
   })
-  // Give a nearly ready theme a short head start. Otherwise show a
-  // compact list without optional sections until the saved layout arrives.
-  const config = await Promise.race([settings, new Promise(resolve => setTimeout(resolve, 60))])
+  // In a browser tab, give the saved layout its usual head start to avoid
+  // flashing a temporary list. An installed app can show the list earlier.
+  const grace = standalone() ? 60 : 120
+  const config = await Promise.race([settings, new Promise(resolve => setTimeout(resolve, grace))])
   applyConfig(config ?? { ...state.config, layout: "list", show_terminal: false,
     show_map: false, show_price: false, show_latency: false, hero_subtitle: "" })
   route()

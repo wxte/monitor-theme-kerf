@@ -1,6 +1,6 @@
 # Kerf
 
-当前正式版为 **v1.0.3**。已安装旧编号 2.x 的站点若检查更新时未提示新版本，可在「主题」页上传本仓库正式版的 `theme.tar.gz`，沿用 `kerf` 主题标识和原设置。
+当前正式版为 **v1.0.4**。已安装旧编号 2.x 的站点若检查更新时未提示新版本，可在「主题」页上传本仓库正式版的 `theme.tar.gz`，沿用 `kerf` 主题标识和原设置。
 
 [monitor](https://github.com/monitor-probe/monitor) 的公开状态页主题。黑白极简，标题用一套自制的细线断笔字体：每个笔画在交接处断开一道细缝（kerf，锯缝），节点报告做成终端窗口，节点卡片做成价格卡的样子：价格、CPU / 内存 / 磁盘 / 流量进度条、各线路延迟与丢包。
 
@@ -126,7 +126,7 @@ node --test tools/test-startup.mjs
 - 字体 WOFF2 并预加载，回退字体按真实字宽校准，字体换入时版面不跳
 - 页面在下载脚本时同时请求站点信息、主题设置和节点数据。脚本直接使用这三次请求的结果，避免 WebKit 重复下载。节点数据不写入本地存储
 - 首次请求遇到短暂的网络或服务故障时会快速重试一次。权限检查失败时不显示节点
-- 确认有权查看后，如果主题设置还没返回，先显示精简列表。配置加载完成后恢复所选布局
+- 确认有权查看后，普通标签页最多等 120 毫秒，主屏幕独立窗口最多等 60 毫秒。主题设置一到就显示所选布局，超时先展示精简列表
 - 收到实时数据后取消尚未完成的首次读取，避免列表倒退到旧状态
 - 屏幕外的行和卡片不排版、不绘制（`content-visibility`），也不做每 2 秒的更新，滚到时再补上最新数据
 - 只移动顺序变了的元素，推送不会让动画重播
@@ -136,10 +136,10 @@ node --test tools/test-startup.mjs
 
 ## 发布
 
-1. 改 `theme.json` 的 `version`（比如 `1.0.3`），提交到 main
-2. 在 GitHub 仓库页右侧 **Releases → Draft a new release**，tag 填 `v1.0.3`（和 version 对上，前面加 v），点 **Publish release**
+1. 改 `theme.json` 的 `version`（比如 `1.0.4`），提交到 main
+2. 在 GitHub 仓库页右侧 **Releases → Draft a new release**，tag 填 `v1.0.4`（和 version 对上，前面加 v），点 **Publish release**
 
-`.github/workflows/release.yml` 会自动检查 tag 与 `version` 一致（不一致时面板的一键更新会每次都重装），打包、校验 gzip 尾部，然后把 `theme.tar.gz` 上传到这个 release。也可以直接推送 tag：`git tag v1.0.3 && git push origin v1.0.3`，效果相同。
+`.github/workflows/release.yml` 会自动检查 tag 与 `version` 一致（不一致时面板的一键更新会每次都重装），打包、校验 gzip 尾部，然后把 `theme.tar.gz` 上传到这个 release。也可以直接推送 tag：`git tag v1.0.4 && git push origin v1.0.4`，效果相同。
 
 本地打包：`sh tools/pack.sh`。
 
@@ -151,7 +151,8 @@ node --test tools/test-startup.mjs
 
 - 只用同源的 `/api/me`、`/api/nodes`、`/api/nodes/{id}/metrics`、`/api/ws`、`/api/themes/kerf/config`
 - `/api/ws?gzip` 收压缩帧，按到达顺序逐帧解压；10 秒没有新帧当作断流重连；连不上（含满额 503）时每 5 秒轮询 `/api/nodes`，并定时重试 WebSocket
-- 切到后台即停轮询和推送处理，已收到数据的连接最多保留 8 秒，离开页面则立即断开。切回前台合并重复的恢复事件，刷新一次节点。复用连接时先等节点请求通过权限检查，再接收推送。连接失效时自动重连
+- 普通浏览器标签页进入后台即断开推送、停止轮询。返回时同时重连和刷新节点，先到的推送可直接更新面板，迟到的旧数据不会覆盖新数据
+- 主屏幕独立窗口短暂切到后台时暂停处理推送和轮询，已收到数据的连接最多复用 8 秒。复用前先等节点请求通过权限检查。离开页面则立即断开
 - 到期天数用 `expires_in`、离线时长用 `last_seen_ago`，旧 hub 没有这两个字段时才用浏览器时钟自算
 - 节点上报的字符串、分组名、公开备注、主题设置全部按纯文本渲染
 - 节点指标缺失或格式不对时只把这个节点当作「不可用」，不影响其它节点
