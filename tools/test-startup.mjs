@@ -59,7 +59,7 @@ async function open(t, { held = [], isPublic = true, offline = false, authed = f
     if (path.startsWith('/api/')) {
       await gates.get(path)?.wait
       if (f.offline) return route.abort('internetdisconnected')
-      if (path === me) return route.fulfill({ json: { site_name: 'Fixture site', public_page: isPublic, authed } })
+      if (path === me) return route.fulfill({ json: { site_name: 'Fixture site', public_page: isPublic, authed, history_days: 30 } })
       if (path === theme) return route.fulfill({ json: { ...settings, ...(layout && { layout, show_latency: true }), ...config } })
       if (path === nodes) return route.fulfill({ json: { nodes: [{ id: 'delta', name: f.name, online: !!layout, ...node }] } })
       if (path === '/api/nodes/delta/metrics') {
@@ -187,6 +187,29 @@ test('return from background keeps existing data, refreshes HTTP and reconnects 
   assert.ok(f.sockets > sockets, 'expected a fresh socket')
 })
 
+test('manual refresh keeps the previous snapshot visible and finishes on a fresh push', async t => {
+  const f = await open(t)
+  const refresh = f.page.getByRole('button', { name: '刷新节点数据' })
+  await row(f.page).waitFor()
+  f.hold(nodes)
+  const reads = f.count(nodes)
+  await refresh.tap()
+  await f.page.locator('.kerf-sync button[aria-busy=true]:disabled').waitFor()
+  assert.ok(await row(f.page).isVisible())
+  assert.equal(f.count(nodes), reads + 1)
+  f.socket.send(JSON.stringify({ nodes: [{ id: 'delta', name: 'Updated', online: false }] }))
+  await row(f.page, 'Updated').waitFor()
+  assert.equal(await refresh.getAttribute('aria-busy'), 'false')
+  assert.ok(await refresh.isEnabled())
+  f.release(nodes)
+  // Finish the previous tap's animation before testing the next tap.
+  await refresh.locator('svg').evaluate(el => Promise.all(el.getAnimations().map(a => a.finished)))
+  await f.page.emulateMedia({ reducedMotion: 'reduce' })
+  await refresh.tap()
+  await row(f.page).waitFor()
+  assert.equal(await refresh.locator('svg').evaluate(el => el.getAnimations().length), 0)
+})
+
 test('signed-in visitor can load the private dashboard', async t => {
   const { page } = await open(t, { isPublic: false, authed: true })
   await row(page).waitFor()
@@ -234,6 +257,7 @@ for (const layout of ['list', 'cards', 'rings', 'table', 'map']) {
     if (layout === 'table') {
       left = await table.evaluate(el => { el.scrollLeft = el.scrollWidth; return el.scrollLeft })
       assert.ok(left > 0)
+      await page.locator('.nodes-table.scrolled').waitFor()
     }
     await node.locator(cards ? '.lat-row' : '.lane').first().tap()
     await page.locator('button[data-k=ping][aria-pressed=true]').waitFor()
@@ -361,6 +385,51 @@ test('node traffic follows the provider while aggregate traffic stays binary', a
   assert.match(await spec.innerText(), /↓ 500 GB/)
   f.socket.send(JSON.stringify({ nodes: [node] }))
   await spec.filter({ hasText: '466 GB / 931 GB' }).waitFor()
+})
+
+test('rotating after a chart tap dismisses the stale tooltip and keeps the selected range visible', async t => {
+  const { page } = await open(t, { path: '/node/delta', layout: 'list' })
+  await page.setViewportSize({ width: 844, height: 390 })
+  await page.locator('button[data-k=ping]').tap()
+  const last = page.locator('button[data-k="720"]')
+  await last.tap()
+  const chart = page.locator('.chart.tall svg')
+  await chart.locator('.hover-line').waitFor({ state: 'attached' })
+  await chart.evaluate(el => el.scrollIntoView({ block: 'center', behavior: 'instant' }))
+  await chart.tap({ position: { x: 25, y: 70 } })
+  await page.locator('.chart.tall .tip').waitFor()
+  await page.setViewportSize({ width: 320, height: 568 })
+  await page.locator('.chart.tall .tip').waitFor({ state: 'hidden' })
+  for (const reload of [false, true]) {
+    if (reload) await page.reload()
+    await page.waitForFunction(() => {
+      const active = document.querySelector('button[data-k="720"][aria-pressed=true]')
+      if (!active) return false
+      const item = active.getBoundingClientRect(), box = active.parentElement.getBoundingClientRect()
+      return item.left >= box.left && item.right <= box.right
+    })
+    assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 320)
+  }
+})
+
+test('group selection survives rotation and long strings stay within the phone viewport', async t => {
+  const long = 'FrankfurtInternationalEnterpriseNode0123456789'
+  const f = await open(t, { config: { hero_title: long, hero_subtitle: long, notice: long, footer_text: long } })
+  const { page } = f
+  await page.setViewportSize({ width: 844, height: 390 })
+  await row(page).waitFor()
+  const groups = Array.from({ length: 6 }, (_, i) => ({ id: i + 1, name: long, group: '分组' + i, online: false }))
+  f.socket.send(JSON.stringify({ nodes: groups }))
+  const chosen = page.locator('.tab[data-sel="分组5"]')
+  await chosen.tap()
+  await page.setViewportSize({ width: 390, height: 844 })
+  await page.waitForFunction(() => {
+    const el = document.querySelector('.tab[data-sel="分组5"][aria-pressed=true]')
+    if (!el) return false
+    const b = el.getBoundingClientRect(), strip = el.parentElement.getBoundingClientRect()
+    return strip.left <= b.left && strip.right >= b.right
+  })
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth), 390)
 })
 
 test('the compact summary ignores the removed preference and totals billed usage per group', async t => {

@@ -364,6 +364,7 @@ function updateSync() {
   }
   const disabled = busy || mode === "paused"
   if (bar.button.disabled !== disabled) bar.button.disabled = disabled
+  if (bar.button.getAttribute("aria-busy") !== String(busy)) bar.button.setAttribute("aria-busy", String(busy))
 }
 
 function startStream({ onNodes, onError, onClosed }) {
@@ -501,6 +502,16 @@ if ("scrollRestoration" in history) history.scrollRestoration = "manual"
 document.addEventListener("click", (e) => { pressedNode = e.target.closest?.(".card, .row") || null }, true)
 document.addEventListener("keydown", (e) => { pressedNode = e.target.closest?.(".card, .row") || null }, true)
 
+// Measure the untransformed row. A hover lift or press scale is temporary
+// and must not accumulate in the saved scroll position on repeated visits.
+function nodeTop(el) {
+  const rect = el.getBoundingClientRect()
+  const transform = getComputedStyle(el).transform
+  if (transform === "none") return rect.top
+  const m = new DOMMatrixReadOnly(transform)
+  return rect.top - m.m42 + (rect.height - rect.height / m.m22) / 2
+}
+
 function go(path, tab) {
   if (location.pathname + location.search + location.hash === path) {
     if (home) document.getElementById(location.hash.slice(1) || "overview")?.scrollIntoView()
@@ -509,7 +520,7 @@ function go(path, tab) {
   if (home) {
     homeScroll = window.scrollY
     homeAnchor = pressedNode?.__nodeId != null ? {
-      id: pressedNode.__nodeId, top: pressedNode.getBoundingClientRect().top, left: home.list.scrollLeft,
+      id: pressedNode.__nodeId, top: nodeTop(pressedNode), left: home.list.scrollLeft,
     } : null
     cameFromHome = true
   } else cameFromHome = false
@@ -576,7 +587,7 @@ function restoreHome(scroll = homeScroll, anchor = homeAnchor) {
   if (anchor?.left && list?.classList.contains("nodes-table")) list.scrollLeft = anchor.left
   window.scrollTo({ top: scroll, behavior: "instant" })
   const item = anchor && (home?.cards.get(anchor.id) || home?.rows.get(anchor.id))
-  if (item) window.scrollBy({ top: item.el.getBoundingClientRect().top - anchor.top, behavior: "instant" })
+  if (item) window.scrollBy({ top: nodeTop(item.el) - anchor.top, behavior: "instant" })
   // sizes are remembered once drawn; then the rows can go back to being skipped
   if (settle) setTimeout(() => list.classList.remove("settle"), 600)
 }
@@ -796,7 +807,7 @@ function chooseView(value) {
     const old = r.list.getBoundingClientRect().top
     const near = old < 50 ? Array.from(r.list.children).find(el =>
       el.__nodeId != null && el.getBoundingClientRect().bottom > 80) : null
-    const anchor = near && { id: near.__nodeId, top: Math.max(60, near.getBoundingClientRect().top) }
+    const anchor = near && { id: near.__nodeId, top: Math.max(60, nodeTop(near)) }
     const scroll = scrollY
     mountResults(r)
     r.quiet = true
@@ -904,11 +915,18 @@ function renderHome() {
   r.termCmd = h("div", { class: "cmd line" }, r.termCmdText)
   r.termHost = h("div", { class: "line" })
   r.termRows = h("div", { class: "term-rows" })
+  const refreshIcon = s("svg", { viewBox: "0 0 24 24", width: 14, height: 14, fill: "none", stroke: "currentColor",
+    "stroke-width": 1.7, "stroke-linecap": "round", "stroke-linejoin": "round", "aria-hidden": true },
+    s("path", { d: "M20 4v6h-6M20 10a8 8 0 1 0-2 7.5" }))
   r.sync = {
     status: h("span", { role: "status" }),
     time: h("span"),
-    button: h("button", { type: "button", text: "刷新 ↻", "aria-label": "刷新节点数据",
-      on: { click: () => syncInfo.refresh() } }),
+    button: h("button", { type: "button", "aria-label": "刷新节点数据",
+      on: { click: () => {
+        if (motionOK()) refreshIcon.animate?.([{ transform: "rotate(0)" }, { transform: "rotate(1turn)" }],
+          { duration: 520, easing: "ease-in-out" })
+        syncInfo.refresh()
+      } } }, "刷新", refreshIcon),
   }
   r.sync.el = h("div", { class: "kerf-sync" }, r.sync.status, r.sync.time, r.sync.button)
   r.termOut = h("div", { class: "term-out", role: "status", hidden: true })
@@ -988,6 +1006,9 @@ function mountResults(r) {
   r.tableHead = mode === "table" ? makeTableHead() : null
   r.list = h("div", { class: mode === "table" ? "nodes-table" : rows ? "rows" : mode === "rings" ? "grid rings" : "grid" },
     r.tableHead, r.skel)
+  if (r.tableHead) r.list.addEventListener("scroll", e => {
+    e.currentTarget.classList.toggle("scrolled", e.currentTarget.scrollLeft > 1)
+  }, { passive: true })
   r.results.dataset.layout = mode
   r.results.replaceChildren()
   r.geo = mode === "map" ? buildMap(false) : null
@@ -1042,6 +1063,7 @@ function updateHome() {
     clear(r.tabs)
     r.tabs.hidden = groups.length === 0
     r.tabCount = new Map()
+    r.alignGroups = r.strip = r.regroupScroll = null
     if (groups.length) {
       const tab = (label, sel) => {
         const count = h("span", { class: "count" })
@@ -1063,29 +1085,28 @@ function updateHome() {
         strip.classList.toggle("fade-r", strip.scrollLeft < max - 2)
       }
       strip.addEventListener("scroll", edges, { passive: true })
-      requestAnimationFrame(() => {
+      r.alignGroups = (recenter = false) => {
+        if (!strip.isConnected) return
         const on = strip.querySelector('[aria-pressed="true"]')
-        if (on && strip.scrollWidth > strip.clientWidth) strip.scrollLeft = on.offsetLeft - (strip.clientWidth - on.offsetWidth) / 2
+        if (!on) return
+        r.pill.style.width = `${on.offsetWidth}px`
+        r.pill.style.transform = `translateX(${on.offsetLeft - 4}px)`
+        if ((recenter || r.regroupScroll !== on.dataset.sel) && strip.scrollWidth > strip.clientWidth) {
+          strip.scrollTo({ left: on.offsetLeft - (strip.clientWidth - on.offsetWidth) / 2,
+            behavior: !recenter && r.regroupScroll && motionOK() ? "smooth" : "instant" })
+        }
+        r.regroupScroll = on.dataset.sel
         edges()
-      })
+      }
     }
   }
   if (r.strip) {
     const want = state.group === null ? "\u0000all" : state.group.name
-    let on = null
     for (const b of r.strip.querySelectorAll(".tab")) {
       const pressed = b.dataset.sel === want
       b.setAttribute("aria-pressed", pressed ? "true" : "false")
-      if (pressed) on = b
     }
-    if (on) requestAnimationFrame(() => {
-      r.pill.style.width = `${on.offsetWidth}px`
-      r.pill.style.transform = `translateX(${on.offsetLeft - 4}px)`
-      if (r.regroupScroll !== want && r.strip.scrollWidth > r.strip.clientWidth) {
-        r.strip.scrollTo({ left: on.offsetLeft - (r.strip.clientWidth - on.offsetWidth) / 2, behavior: r.regroupScroll ? "smooth" : "instant" })
-      }
-      r.regroupScroll = want
-    })
+    requestAnimationFrame(() => r.alignGroups?.())
   }
   if (r.tabCount) {
     for (const [name, el] of r.tabCount) {
@@ -2009,6 +2030,16 @@ const PALETTE = [
   { color: "var(--ok)", dash: "4 3" },
 ]
 
+// Scroll just the range picker, never the page or an ancestor panel.
+function revealRange(strip) {
+  if (!strip?.isConnected || strip.scrollWidth <= strip.clientWidth) return
+  const active = strip.querySelector('[aria-pressed="true"]')
+  if (!active) return
+  const box = strip.getBoundingClientRect(), item = active.getBoundingClientRect()
+  if (item.left < box.left + 2) strip.scrollLeft += item.left - box.left - 3
+  else if (item.right > box.right - 2) strip.scrollLeft += item.right - box.right + 3
+}
+
 function renderNode(id) {
   clear(shell.main)
   const r = (detail = { id, tab: "metrics", hours: 6, data: null, timer: null, charts: [], built: !!state.nodes })
@@ -2083,6 +2114,7 @@ function renderNode(id) {
   function syncSeg() {
     for (const b of r.tabSeg.children) b.setAttribute("aria-pressed", String(b.dataset.k === r.tab))
     for (const b of r.rangeSeg.children) b.setAttribute("aria-pressed", String(Number(b.dataset.k) === r.hours))
+    requestAnimationFrame(() => revealRange(r.rangeSeg))
   }
   syncSeg()
 
@@ -2656,6 +2688,8 @@ function chart({ label, series, max, fmt, tipFmt, gap, tall, current }) {
 
   let geom = null
   function draw() {
+    // Touch tooltips are pinned to the old chart width until dismissed.
+    if (!tip.hidden) hide()
     const W = Math.max(200, el.clientWidth || svgEl.clientWidth || 600)
     const H = svgEl.clientHeight || (tall ? 220 : 140)
     const padL = 0, padR = W < 480 ? 44 : 52, padT = 6, padB = 18
@@ -2728,11 +2762,11 @@ function chart({ label, series, max, fmt, tipFmt, gap, tall, current }) {
     }
     tip.hidden = false
     const left = (geom.X(tx) / geom.W) * rect.width
-    const room = rect.width - tip.offsetWidth
+    const room = Math.max(0, rect.width - tip.offsetWidth)
     // A finger covers what is right of where it touches, so on a touch screen
     // the box goes to the far side of the chart from the finger.
     tip.style.left = `${e.pointerType === "touch" || e.pointerType === "pen"
-      ? (left > rect.width / 2 ? 0 : Math.max(0, room))
+      ? (left > rect.width / 2 ? 0 : room)
       : Math.min(Math.max(0, left + 12), room)}px`
     touching = e.pointerType === "touch" || e.pointerType === "pen"
   }
@@ -2763,10 +2797,17 @@ document.addEventListener("pointerdown", (e) => {
   for (const c of (detail || home)?.charts ?? []) c.dismissOutside(e.target)
 }, { passive: true, capture: true })
 
-let resizeTimer = null
+let resizeTimer = null, layoutWidth = innerWidth
 window.addEventListener("resize", () => {
   clearTimeout(resizeTimer)
-  resizeTimer = setTimeout(() => (detail || home)?.charts?.forEach((c) => c.draw()), 120)
+  resizeTimer = setTimeout(() => {
+    if (layoutWidth !== innerWidth) {
+      layoutWidth = innerWidth
+      home?.alignGroups?.(true)
+      revealRange(detail?.rangeSeg)
+    }
+    ;(detail || home)?.charts?.forEach(c => c.draw())
+  }, 120)
 })
 
 /* ════════════════════════ top level ════════════════════════ */
@@ -2869,7 +2910,7 @@ async function main() {
   if (!home) return
   const scroll = scrollY
   const first = scroll > 0 && [...home.rows.values()].find(item => item.el.getBoundingClientRect().bottom > 60)
-  const anchor = first ? { id: first.el.__nodeId, top: first.el.getBoundingClientRect().top } : null
+  const anchor = first ? { id: first.el.__nodeId, top: nodeTop(first.el) } : null
   quietHome = true
   route()
   if (scroll > 0) restoreHome(scroll, anchor)
