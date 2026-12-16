@@ -479,6 +479,9 @@ section[id], header[id] { scroll-margin-top: 80px; }
 }
 .row:hover { background: var(--surface-soft); }
 .row { content-visibility: auto; contain-intrinsic-size: auto 66px; }
+/* When the map nearly fills the page, settling estimated row heights at
+   the bottom can shift a region button between touchstart and click. */
+#node-results[data-layout="map"] .rows:not(:has(> :nth-child(9))) > .row { content-visibility: visible; }
 .row .who { min-width: 0; }
 .row .nm { display: flex; align-items: center; gap: 10px; color: var(--ink); font-weight: 500; font-size: 17px; line-height: 24px; min-width: 0; }
 .row .nm span { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }

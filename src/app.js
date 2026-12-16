@@ -903,9 +903,11 @@ function chooseView(value) {
   } catch { /* the in-memory selection still applies */ }
   syncViews()
   const section = document.getElementById("nodes")
-  const atTop = section.getBoundingClientRect().top > 90
+  const sectionTop = section.getBoundingClientRect().top
+  const atTop = sectionTop > 90
   if (prev !== currentView()) {
     // Keep the header, terminal, filters, statistics and stream mounted.
+    const inResults = r.results.getBoundingClientRect().top < 50
     const old = r.list.getBoundingClientRect().top
     const near = old < 50 ? Array.from(r.list.children).find(el =>
       el.__nodeId != null && el.getBoundingClientRect().bottom > 80) : null
@@ -915,9 +917,14 @@ function chooseView(value) {
     r.quiet = true
     updateHome()
     if (anchor && currentView() !== "map") restoreHome(scroll, anchor)
-    else if (old < 50) r.results.scrollIntoView({ behavior: "instant" })
-    // WebKit can clamp the page scroll while the result list is empty.
-    else if (scrollY !== scroll) window.scrollTo({ top: scroll, behavior: "instant" })
+    else if (inResults) r.results.scrollIntoView({ behavior: "instant" })
+    else if (!atTop) {
+      // Moving the overview map changes the height above the summary. Account
+      // for any scroll anchoring the browser has already done.
+      // A fractional negative scrollBy can drift a pixel on every round trip.
+      const shift = Math.round(section.getBoundingClientRect().top - sectionTop)
+      if (shift) window.scrollBy({ top: shift, behavior: "instant" })
+    }
   }
   if (atTop) section.scrollIntoView({ behavior: "instant" })
 }
@@ -1011,7 +1018,7 @@ function renderHome() {
     ? h("div", { class: entry("notice reveal", still) }, h("span", { class: "tag", text: "公告" }), h("span", { class: "txt", text: c.notice }))
     : null
 
-  r.map = c.show_map ? buildMap(still) : null
+  r.overviewMap = c.show_map ? h("div", { class: entry("wrap reveal reveal-3", still) }) : null
 
   // terminal report
   r.termTitle = h("span")
@@ -1073,7 +1080,7 @@ function renderHome() {
 
   r.tabs = h("div", { class: "tabs", hidden: true })
   r.results = h("div", { id: "node-results" })
-  mountResults(r)
+  mountResults(r, still)
   r.empty = h("div", { class: "empty", hidden: true, text: "这里还没有节点" })
   r.sectionLede = h("p", { class: "lede" })
 
@@ -1084,7 +1091,7 @@ function renderHome() {
         r.title,
         c.hero_subtitle ? h("p", { class: entry("lede reveal reveal-2", still), text: c.hero_subtitle }) : null,
         r.chip)),
-    r.map ? h("div", { class: entry("wrap reveal reveal-3", still) }, r.map.el) : null,
+    r.overviewMap,
     term,
     h("section", { class: "section", id: "nodes" },
       h("div", { class: "wrap" },
@@ -1097,7 +1104,7 @@ function renderHome() {
   if (!restorePosition && location.hash) document.getElementById(location.hash.slice(1))?.scrollIntoView({ behavior: "instant" })
 }
 
-function mountResults(r) {
+function mountResults(r, still = false) {
   for (const group of [r.rows, r.cards]) {
     for (const item of group.values()) item.destroy()
     group.clear()
@@ -1115,11 +1122,19 @@ function mountResults(r) {
   }, { passive: true })
   r.results.dataset.layout = mode
   r.results.replaceChildren()
-  r.geo = mode === "map" ? buildMap(false) : null
-  if (r.geo) {
+  // The overview and the map view share one interactive map and its markers.
+  // Move it only when its destination changes, so other views keep their animation.
+  const mapView = mode === "map"
+  if (r.overviewMap) r.overviewMap.hidden = mapView
+  if (mapView || r.overviewMap) r.map ??= buildMap(still)
+  else r.map = null
+  r.regions = null
+  if (mapView) {
     r.regions = h("div", { class: "regions", role: "group", "aria-label": "按地区筛选" })
-    r.results.append(h("div", { class: "node-map" }, r.geo.el, r.regions))
+    r.results.append(h("div", { class: "node-map" }, r.map.el, r.regions))
     r.regionKey = null
+  } else if (r.overviewMap && !r.overviewMap.firstChild) {
+    r.overviewMap.append(r.map.el)
   }
   r.clearFilters = h("button", { class: "clear-filters", type: "button",
     on: { click: () => { state.country = null; state.query = ""; updateHome() } } })
@@ -1132,8 +1147,8 @@ function updateRegions(r, nodes) {
     if (code) counts.set(code, (counts.get(code) || 0) + 1)
   }
   if (state.country && !counts.has(state.country)) state.country = null
-  if (r.geo) {
-    r.geo.update(nodes)
+  r.map?.update(nodes)
+  if (r.regions) {
     const key = JSON.stringify([...counts])
     if (key !== r.regionKey) {
       r.regionKey = key
@@ -1251,7 +1266,6 @@ function updateHome() {
   updateSummary(r.stats, sum)
   updateSync()
 
-  r.map?.update(nodes)
   const shown = arrange(nodes)
 
   // terminal report

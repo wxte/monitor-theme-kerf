@@ -2,7 +2,7 @@
   "name": "Kerf",
   "short": "kerf",
   "description": "黑白极简，细线断笔标题字，终端式实时报告",
-  "version": "1.0.4",
+  "version": "1.0.5",
   "author": "wxte",
   "url": "https://github.com/wxte/monitor-theme-kerf",
   "config": [
@@ -35,7 +35,7 @@
       "type": "boolean",
       "label": "显示点阵世界地图",
       "default": true,
-      "help": "大标题下方的点阵地图，有节点的国家亮起来"
+      "help": "在大标题下方显示点阵地图。切换到地图视图时，只在节点区显示一张可按地区筛选的地图。"
     },
     {
       "key": "show_terminal",

@@ -579,6 +579,96 @@ test('terminal ping works outside the filtered list and skips cached results for
   assert.equal(f.count('/api/nodes/delta/metrics'), 1)
 })
 
+async function pickView(page, mode) {
+  await page.locator('#view-toggle').tap()
+  await page.locator(mode ? `[data-view="${mode}"]` : '.view-default').tap()
+}
+
+async function checkMaps(page, mode, showMap) {
+  await page.locator(`#node-results[data-layout="${mode}"]`).waitFor()
+  const inNodes = mode === 'map'
+  const expected = Number(inNodes || showMap)
+  // Count the entire page, including any hidden copies still receiving updates.
+  assert.equal(await page.locator('svg.map').count(), expected, mode)
+  assert.equal(await page.locator('svg.map:visible').count(), expected, mode)
+  assert.equal(await page.locator('#node-results .node-map svg.map').count(), Number(inNodes))
+  assert.equal(await page.locator('.regions').count(), Number(inNodes))
+}
+
+for (const showMap of [true, false]) {
+  test(`map count follows the active layout across reload and navigation (show_map=${showMap})`, async t => {
+    const { page } = await open(t, { layout: 'map', node: { country: 'JP' },
+      config: { show_map: showMap, show_terminal: true, show_latency: false } })
+    await row(page).waitFor()
+    await checkMaps(page, 'map', showMap)
+    await page.locator('.regions [data-region=JP]').tap()
+    await page.locator('.node-map .mark.sel').waitFor()
+    for (const mode of ['list', 'cards', 'rings', 'table', 'map']) {
+      await pickView(page, mode)
+      await checkMaps(page, mode, showMap)
+      assert.ok(await page.locator('.clear-filters').isVisible())
+      if (mode === 'map' || showMap) assert.equal(await page.locator('svg.map .mark.sel').count(), 1)
+    }
+    await page.locator('.regions [data-region=JP][aria-pressed=true]').tap()
+    await row(page).locator('.node-name').tap()
+    await page.locator('button[data-k=metrics][aria-pressed=true]').waitFor()
+    await page.goBack()
+    await checkMaps(page, 'map', showMap)
+    await pickView(page, 'list')
+    await page.reload()
+    await row(page).waitFor()
+    await checkMaps(page, 'list', showMap)
+    await pickView(page, null)
+    await checkMaps(page, 'map', showMap)
+  })
+}
+
+test('a saved map choice keeps one map when home screen settings arrive late', async t => {
+  const f = await open(t, { layout: 'rings', standalone: true, node: { country: 'DE' },
+    config: { show_map: true, show_latency: false } })
+  const { page } = f
+  await checkMaps(page, 'rings', true)
+  await pickView(page, 'map')
+  f.hold(theme)
+  await page.reload({ waitUntil: 'domcontentloaded' })
+  await page.locator('.regions [data-region=DE]').waitFor()
+  await checkMaps(page, 'map', true)
+  f.release(theme)
+  await page.locator('#overview h1').filter({ hasText: settings.hero_title }).waitFor()
+  await checkMaps(page, 'map', true)
+  await pickView(page, null)
+  await checkMaps(page, 'rings', true)
+})
+
+test('the node summary stays in place when moving the map and changing groups', async t => {
+  const f = await open(t, { layout: 'list', config: { show_map: true, show_latency: false } })
+  const { page } = f
+  await page.emulateMedia({ reducedMotion: 'reduce' })
+  await row(page).waitFor()
+  const nodes = Array.from({ length: 20 }, (_, i) => ({
+    id: i + 1, name: 'Fixture-' + i, group: i < 10 ? 'East' : 'West', country: i < 10 ? 'JP' : 'DE', online: false
+  }))
+  f.socket.send(JSON.stringify({ nodes }))
+  await page.locator('.tab[data-sel=East]').waitFor()
+  const summary = page.locator('.home-summary')
+  const top = () => summary.evaluate(el => el.getBoundingClientRect().top)
+  await page.locator('#nodes').evaluate(el => el.scrollIntoView({ behavior: 'instant' }))
+  const start = await top()
+  for (const mode of ['map', 'list', 'map']) {
+    await pickView(page, mode)
+    await checkMaps(page, mode, true)
+    assert.ok(Math.abs(await top() - start) <= 2, 'summary moved when switching to ' + mode)
+  }
+  await page.locator('.regions [data-region=JP]').tap()
+  await page.locator('.tab[data-sel=West]').tap()
+  assert.equal(await page.locator('.regions [data-region=JP]').count(), 0)
+  assert.ok(await page.locator('.clear-filters').isHidden())
+  await pickView(page, null)
+  await checkMaps(page, 'list', true)
+  assert.equal(await page.locator('svg.map .mark.sel').count(), 0)
+  assert.equal(await page.locator('svg.map .mark').count(), 1)
+})
+
 test('changing a local view keeps the site settings and never opens a row underneath the menu', async t => {
   const { page } = await open(t, { layout: 'list', config: { show_latency: false, show_price: false } })
   await row(page).waitFor()
